@@ -1638,6 +1638,54 @@ class WiFiCracker:
             self.log.error("\nInvalid input or interrupted.")
             return -1
     
+    def _terminate_capture_process(self, process) -> None:
+        """Tear down the capture subprocess *and its whole process group*.
+
+        The capture backend is launched as ``sudo <backend>`` with
+        ``preexec_fn=os.setpgrp``, so ``sudo`` and the backend share one
+        process group.  ``process.terminate()`` would only signal the ``sudo``
+        wrapper and leave the backend orphaned with the Wi-Fi interface stuck
+        in RFMON/monitor mode.  Killing the group (SIGTERM, then SIGKILL after
+        a grace period) guarantees the backend is gone on every exit path.
+
+        Idempotent and defensive: safe to call with ``None`` or on an
+        already-exited process, and never raises.  This is invoked from a
+        single ``finally`` block so termination happens no matter how the
+        capture loop is left (normal EOF, timeout, Ctrl-C, SIGTERM, or any
+        unexpected exception).
+        """
+        if process is None or process.poll() is not None:
+            return
+
+        def _killpg(sig: int) -> None:
+            try:
+                os.killpg(os.getpgid(process.pid), sig)
+            except (ProcessLookupError, PermissionError):
+                # ProcessLookupError: group already gone.
+                # PermissionError: backend re-exec'd as root; fall back to
+                # a best-effort non-interactive sudo kill of the group.
+                try:
+                    subprocess.run(
+                        ['sudo', '-n', 'kill', f'-{sig}', f'-{os.getpgid(process.pid)}'],
+                        capture_output=True, timeout=5,
+                    )
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        _killpg(signal.SIGTERM)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _killpg(signal.SIGKILL)
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def capture_network(self, bssid: str, channel) -> bool:
         """Capture a WPA/WPA2 handshake for the selected network.
 
@@ -1677,8 +1725,18 @@ class WiFiCracker:
             # disassociated before setWLANChannel_error_() can change the channel.
             self.cwlan_interface.disassociate()
 
-            # Step 2: Set the channel
-            self.cwlan_interface.setWLANChannel_error_(channel, None)
+            # Step 2: Set the channel. setWLANChannel:error: returns
+            # (success: bool, error). Ignoring it means a failed channel tune
+            # goes unnoticed and the capture silently runs on the wrong channel
+            # until it times out 10 minutes later. Warn (don't abort): on some
+            # adapters the channel is already correct and the call still reports
+            # a soft failure.
+            chan_ok, chan_err = self.cwlan_interface.setWLANChannel_error_(channel, None)
+            if not chan_ok:
+                self.log.warning(
+                    f"Could not tune interface to the target channel ({chan_err}); "
+                    "capture may run on the wrong channel and time out."
+                )
 
             # Determine the network interface
             iface = self.resolve_interface()
@@ -1806,6 +1864,16 @@ class WiFiCracker:
             # tool to appear frozen. A daemon reader thread drains stdout into a
             # queue; the main loop uses queue.get(timeout=0.5) which unblocks every
             # 0.5 s so the elapsed-time check always fires on schedule.
+            # Treat an external SIGTERM like Ctrl-C so it also unwinds through
+            # the finally below (which tears down the capture group) instead of
+            # killing us outright and orphaning the backend in monitor mode.
+            process = None
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _sigterm_handler(signum, frame):
+                raise KeyboardInterrupt
+
+            signal.signal(signal.SIGTERM, _sigterm_handler)
             try:
                 process = subprocess.Popen(
                     cmd,
@@ -1880,18 +1948,7 @@ class WiFiCracker:
                         print("  • Check if network is WPA2 (not WPA3-only)")
                         print("="*70)
 
-                        try:
-                            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            try:
-                                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                            process.wait()
+                        # Teardown is handled by the finally block below.
                         return False
 
                     # Try to fetch the next line; yield control after 0.5 s if
@@ -1959,23 +2016,18 @@ class WiFiCracker:
                     return False
 
             except KeyboardInterrupt:
-                self.log.warning("\nCapture interrupted by user")
-                # process.terminate() only signals the sudo wrapper, leaving
-                # the airsnare child orphaned in RFMON mode. Kill the entire
-                # process group (sudo + airsnare) so nothing is left behind.
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
+                # Raised by Ctrl-C or by our SIGTERM handler above.
+                self.log.warning("\nCapture interrupted — shutting down the capture backend...")
                 return False
+            finally:
+                # Single teardown point for *every* exit path of the capture
+                # loop — normal EOF, timeout, Ctrl-C/SIGTERM, or an unexpected
+                # exception while parsing output. Restore the SIGTERM handler
+                # first, then kill the whole capture process group so neither
+                # sudo nor the backend is left behind with the interface stuck
+                # in monitor mode.
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                self._terminate_capture_process(process)
 
             # Check if capture file was created
             if not exists(self.capture_file):
