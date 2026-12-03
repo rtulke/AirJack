@@ -5,6 +5,12 @@
 prettytable>=2.5.0
 pyfiglet>=0.8.post1
 
+# Optional: nicer terminal UI (paneled banner, colored network table).
+# AirJack falls back to plain output / PrettyTable when rich is absent, so
+# this is not strictly required. On macOS 15+ install it into the *system*
+# Python the launcher uses: /usr/bin/python3 -m pip install rich
+rich>=13.0.0
+
 # macOS framework bindings (required on macOS for CoreWLAN/CoreLocation).
 # On macOS 15+ the launcher/installer deliberately targets the Command Line
 # Tools system Python (3.9) so Location Services works. pyobjc-core 12.0 ships
