@@ -96,6 +96,20 @@ except ImportError as e:
     sys.exit(1)
 
 
+# Optional: rich provides a nicer terminal UI (colored tables, panels).
+# It is deliberately NOT a hard requirement — when rich is unavailable the
+# tool falls back to plain output and PrettyTable, so a missing dependency
+# never breaks a capture or crack. Install it with: pip3 install rich
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table as RichTable
+    from rich.text import Text
+    _RICH_AVAILABLE = True
+except ImportError:
+    _RICH_AVAILABLE = False
+
+
 class _AirJackLocationDelegate(NSObject):
     """Minimal CLLocationManager delegate.
 
@@ -1311,13 +1325,24 @@ class WiFiCracker:
         # Output files (from config or defaults)
         self.capture_file = self.args.capture_file
         self.hashcat_file = self.args.hashcat_file
-        
+
+        # Optional rich console for a nicer UI; None → plain output everywhere.
+        self.console = Console() if _RICH_AVAILABLE else None
+
         # Fancy banner
         if not self.args.no_banner:
             f = Figlet(font='big')
-            print('\n' + f.renderText('AirJack'))
-            print("WiFi Security Testing Tool - For Educational Purposes Only")
-            print("WARNING: Only use on networks you own or have permission to test!\n")
+            banner = f.renderText('AirJack')
+            if self.console is not None:
+                self.console.print(f"[bold cyan]{banner}[/]", highlight=False)
+                self.console.print(Panel(
+                    "WiFi Security Testing Tool — For Educational Purposes Only\n"
+                    "[bold yellow]WARNING:[/] Only use on networks you own or have permission to test!",
+                    border_style="cyan", expand=False))
+            else:
+                print('\n' + banner)
+                print("WiFi Security Testing Tool - For Educational Purposes Only")
+                print("WARNING: Only use on networks you own or have permission to test!\n")
             
     def _apply_config_to_args(self):
         """Apply configuration values to args if not specified on command line."""
@@ -2037,7 +2062,45 @@ class WiFiCracker:
         else:
             # Red for weak signal
             return f"\033[91m{rssi}\033[0m"
-    
+
+    def _rssi_rich_markup(self, rssi) -> str:
+        """RSSI colored with rich markup (same thresholds as colorize_rssi)."""
+        if rssi is None:
+            return "-"
+        if rssi > -60:
+            return f"[green]{rssi}[/]"
+        elif rssi > -80:
+            return f"[yellow]{rssi}[/]"
+        return f"[red]{rssi}[/]"
+
+    def _print_network_table(self) -> None:
+        """Render the (already sorted) scanned networks.
+
+        Uses a rich table with a WPA3 column when rich is available, otherwise
+        falls back to the plain PrettyTable with ANSI-colored RSSI.
+        """
+        if self.console is not None:
+            rt = RichTable(title="Available Networks", header_style="bold cyan")
+            for col in ("#", "Name", "BSSID", "RSSI", "Ch", "Security", "WPA3"):
+                rt.add_column(col)
+            for i, n in enumerate(self.networks):
+                rt.add_row(
+                    str(i + 1), str(n['ssid']), str(n['bssid']),
+                    self._rssi_rich_markup(n['rssi']),
+                    str(n['channel_number']), str(n['security']),
+                    "[green]✓[/]" if n.get('is_wpa3') else "[dim]—[/]",
+                )
+            self.console.print(rt)
+        else:
+            table = PrettyTable(['Number', 'Name', 'BSSID', 'RSSI', 'Channel', 'Security', 'WPA3'])
+            for i, n in enumerate(self.networks):
+                table.add_row([
+                    i + 1, n['ssid'], n['bssid'], self.colorize_rssi(n['rssi']),
+                    n['channel_number'], n['security'],
+                    '✓' if n.get('is_wpa3') else '-',
+                ])
+            print("\n" + str(table))
+
     def scan_networks(self) -> bool:
         """Scan for WiFi networks and display them.
 
@@ -2144,8 +2207,7 @@ class WiFiCracker:
             self.log.error(f"Exception during network scan: {e}")
             return False
 
-        # Parse scan results and display in a table
-        table = PrettyTable(['Number', 'Name', 'BSSID', 'RSSI', 'Channel', 'Security'])
+        # Parse scan results
         self.networks = []
 
         if scan_results is not None and len(scan_results) > 0:
@@ -2211,19 +2273,8 @@ class WiFiCracker:
                 reverse=True
             )
 
-            # Add sorted networks to table
-            for i, network in enumerate(self.networks):
-                colorized_rssi = self.colorize_rssi(network['rssi'])
-                table.add_row([
-                    i + 1, 
-                    network['ssid'], 
-                    network['bssid'], 
-                    colorized_rssi, 
-                    network['channel_number'], 
-                    network['security']
-                ])
-                
-            print("\n" + str(table))
+            # Render the sorted networks (rich table or PrettyTable fallback).
+            self._print_network_table()
             return True
         else:
             self.log.error("No networks found or an error occurred.")
