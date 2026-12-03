@@ -42,7 +42,6 @@ explicit written permission to test. Unauthorized access is illegal.
 """
 
 import queue
-import select
 import signal
 import subprocess
 import re
@@ -61,7 +60,7 @@ import tempfile
 from datetime import datetime
 from os.path import expanduser, join, exists, dirname, abspath
 from time import sleep
-from typing import List, Dict, Tuple, Optional, Any, Union
+from typing import List, Dict, Tuple, Optional, Any
 
 BASE_DIR = dirname(abspath(__file__))
 __version__ = "2.0.0"
@@ -104,7 +103,6 @@ try:
     from rich.console import Console
     from rich.panel import Panel
     from rich.table import Table as RichTable
-    from rich.text import Text
     _RICH_AVAILABLE = True
 except ImportError:
     _RICH_AVAILABLE = False
@@ -1265,7 +1263,7 @@ class ReportGenerator:
 
         # Add recommendations
         if self.report_data['recommendations']:
-            html += f"""
+            html += """
         <h2>Security Recommendations</h2>
             """
 
