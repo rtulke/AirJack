@@ -56,12 +56,15 @@ import platform
 import threading
 import time
 import json
+import csv
 import tempfile
+from datetime import datetime
 from os.path import expanduser, join, exists, dirname, abspath
 from time import sleep
 from typing import List, Dict, Tuple, Optional, Any, Union
 
 BASE_DIR = dirname(abspath(__file__))
+__version__ = "2.0.0"
 
 try:
     import CoreWLAN
@@ -645,6 +648,635 @@ class ConfigManager:
         return config_dict
 
 
+class ReportGenerator:
+    """Generates comprehensive reports for the security test."""
+
+    def __init__(self, args: argparse.Namespace):
+        """Initialize the report generator.
+
+        Args:
+            args: Command-line arguments
+        """
+        self.args = args
+        self.log = logging.getLogger('airjack')
+        self.report_data = {
+            'timestamp': datetime.now().isoformat(),
+            'networks_scanned': 0,
+            'target_network': {},
+            'capture_info': {},
+            'cracking_info': {},
+            'recommendations': []
+        }
+
+    def add_network_data(self, networks: List[Dict[str, Any]]) -> None:
+        """Add network scan data to the report.
+
+        Args:
+            networks: List of scanned networks
+        """
+        self.report_data['networks_scanned'] = len(networks)
+        self.report_data['networks'] = [{
+            'ssid': n['ssid'],
+            'bssid': n['bssid'],
+            'rssi': n['rssi'],
+            'channel': n['channel_number'],
+            'security': n['security'],
+            'is_wpa3': n.get('is_wpa3', False),
+            'last_seen': n.get('last_seen', datetime.now().isoformat())
+        } for n in networks]
+
+        # Add security assessment
+        wpa2_networks = sum(1 for n in networks if 'wpa2' in n['security'].lower() and not n.get('is_wpa3', False))
+        wpa3_networks = sum(1 for n in networks if n.get('is_wpa3', False))
+        weak_networks = sum(1 for n in networks if 'wep' in n['security'].lower() or 'open' in n['security'].lower())
+
+        self.report_data['network_security_assessment'] = {
+            'wpa2_networks': wpa2_networks,
+            'wpa3_networks': wpa3_networks,
+            'weak_networks': weak_networks
+        }
+
+        # Add recommendations
+        if weak_networks > 0:
+            self.report_data['recommendations'].append({
+                'severity': 'High',
+                'description': f'Found {weak_networks} networks with weak security (WEP or Open). These should be upgraded immediately.'
+            })
+
+        if wpa2_networks > 0:
+            self.report_data['recommendations'].append({
+                'severity': 'Medium',
+                'description': f'Found {wpa2_networks} networks using WPA2. Consider upgrading to WPA3 for better security.'
+            })
+
+    def set_target_network(self, network: Dict[str, Any]) -> None:
+        """Set target network information.
+
+        Args:
+            network: Target network information
+        """
+        self.report_data['target_network'] = {
+            'ssid': network['ssid'],
+            'bssid': network['bssid'],
+            'security': network['security'],
+            'channel': network['channel_number'],
+            'is_wpa3': network.get('is_wpa3', False)
+        }
+
+    def add_capture_info(self, capture_file: str, hashcat_file: str, duration: float) -> None:
+        """Add handshake capture information.
+
+        Args:
+            capture_file: Path to capture file
+            hashcat_file: Path to hashcat file
+            duration: Capture duration in seconds
+        """
+        self.report_data['capture_info'] = {
+            'capture_file': capture_file,
+            'hashcat_file': hashcat_file,
+            'duration': duration,
+            'capture_time': datetime.now().isoformat()
+        }
+
+    def add_cracking_result(self, method: str, password: str = None, duration: float = None) -> None:
+        """Add password cracking results.
+
+        Args:
+            method: Cracking method used
+            password: Found password or None
+            duration: Cracking duration in seconds
+        """
+        self.report_data['cracking_info'] = {
+            'method': method,
+            'password_found': password is not None,
+            'password': password,
+            'duration': duration,
+            'timestamp': datetime.now().isoformat()
+        }
+
+        # Add recommendations based on password strength
+        if password:
+            password_strength = self._assess_password_strength(password)
+            self.report_data['cracking_info']['password_strength'] = password_strength
+
+            if password_strength['score'] < 3:
+                self.report_data['recommendations'].append({
+                    'severity': 'High',
+                    'description': f'The network password was successfully cracked and has a weak strength score of {password_strength["score"]}/5. Use a stronger password with more complexity.'
+                })
+            elif password_strength['score'] == 3:
+                self.report_data['recommendations'].append({
+                    'severity': 'Medium',
+                    'description': 'The network password has medium strength. Consider using a longer password with more complexity.'
+                })
+
+    def _assess_password_strength(self, password: str) -> Dict[str, Any]:
+        """Assess the strength of a password.
+
+        Args:
+            password: Password to assess
+
+        Returns:
+            Dict[str, Any]: Strength assessment
+        """
+        # Simple password strength assessment
+        length = len(password)
+        has_upper = any(c.isupper() for c in password)
+        has_lower = any(c.islower() for c in password)
+        has_digit = any(c.isdigit() for c in password)
+        has_special = any(not c.isalnum() for c in password)
+
+        # Count character types
+        char_types = sum([has_upper, has_lower, has_digit, has_special])
+
+        # Calculate score (0-5)
+        score = 0
+
+        # Length contributes up to 2 points
+        if length >= 8:
+            score += 1
+        if length >= 12:
+            score += 1
+
+        # Character types contribute up to 2 points
+        if char_types >= 2:
+            score += 1
+        if char_types >= 3:
+            score += 1
+
+        # Bonus point for length >= 16 and all character types
+        if length >= 16 and char_types == 4:
+            score += 1
+
+        return {
+            'score': score,
+            'length': length,
+            'has_uppercase': has_upper,
+            'has_lowercase': has_lower,
+            'has_digits': has_digit,
+            'has_special': has_special,
+            'char_types': char_types
+        }
+
+    def generate_report(self) -> str:
+        """Generate a security report.
+
+        Returns:
+            str: Path to generated report
+        """
+        if not self.args.export_format:
+            self.log.info("No export format specified, skipping report generation.")
+            return None
+
+        self.log.info("Generating security report...")
+
+        # Get export format and path
+        export_format = self.args.export_format.lower()
+        export_dir = getattr(self.args, 'report_path', os.getcwd())
+        os.makedirs(os.path.expanduser(export_dir), exist_ok=True)
+
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        export_path = os.path.join(os.path.expanduser(export_dir), f"airjack_report_{timestamp}")
+
+        # Add general info
+        self.report_data['airjack_version'] = __version__
+        self.report_data['generation_time'] = datetime.now().isoformat()
+        self.report_data['summary'] = self._generate_summary()
+
+        # Export based on format
+        if export_format == 'json':
+            export_path += '.json'
+            with open(export_path, 'w') as f:
+                json.dump(self.report_data, f, indent=2)
+
+        elif export_format == 'csv':
+            export_path += '.csv'
+
+            # Create a flattened version for CSV
+            flat_data = self._flatten_report_data()
+
+            with open(export_path, 'w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=flat_data.keys())
+                writer.writeheader()
+                writer.writerow(flat_data)
+
+        elif export_format == 'txt':
+            export_path += '.txt'
+
+            with open(export_path, 'w') as f:
+                f.write(self._generate_text_report())
+
+        elif export_format == 'html':
+            export_path += '.html'
+
+            with open(export_path, 'w') as f:
+                f.write(self._generate_html_report())
+
+        self.log.info(f"Report generated and saved to: {export_path}")
+        return export_path
+
+    def _flatten_report_data(self) -> Dict[str, Any]:
+        """Flatten nested report data for CSV export.
+
+        Returns:
+            Dict[str, Any]: Flattened data
+        """
+        flat_data = {
+            'timestamp': self.report_data['timestamp'],
+            'airjack_version': self.report_data['airjack_version'],
+            'networks_scanned': self.report_data['networks_scanned']
+        }
+
+        # Add target network info
+        if self.report_data['target_network']:
+            for k, v in self.report_data['target_network'].items():
+                flat_data[f'target_{k}'] = v
+
+        # Add capture info
+        if self.report_data['capture_info']:
+            for k, v in self.report_data['capture_info'].items():
+                flat_data[f'capture_{k}'] = v
+
+        # Add cracking info
+        if self.report_data['cracking_info']:
+            for k, v in self.report_data['cracking_info'].items():
+                flat_data[f'cracking_{k}'] = v
+
+        # Add summary
+        if 'summary' in self.report_data:
+            flat_data['summary'] = self.report_data['summary']
+
+        return flat_data
+
+    def _generate_summary(self) -> str:
+        """Generate a summary of the security test.
+
+        Returns:
+            str: Summary text
+        """
+        summary = []
+
+        # Networks overview
+        summary.append(f"Scanned {self.report_data['networks_scanned']} networks.")
+
+        if 'network_security_assessment' in self.report_data:
+            assessment = self.report_data['network_security_assessment']
+            summary.append(f"Found {assessment.get('wpa3_networks', 0)} WPA3 networks, "
+                        f"{assessment.get('wpa2_networks', 0)} WPA2 networks, and "
+                        f"{assessment.get('weak_networks', 0)} networks with weak security.")
+
+        # Target network
+        if self.report_data['target_network']:
+            target = self.report_data['target_network']
+            summary.append(f"Targeted network '{target['ssid']}' using {target['security']} security.")
+
+        # Cracking result
+        if self.report_data['cracking_info']:
+            cracking = self.report_data['cracking_info']
+            if cracking.get('password_found', False):
+                summary.append(f"Successfully cracked password using {cracking['method']} attack.")
+
+                if 'password_strength' in cracking:
+                    strength = cracking['password_strength']
+                    summary.append(f"Password strength score: {strength['score']}/5.")
+            else:
+                summary.append(f"Unable to crack password using {cracking['method']} attack.")
+
+        # Join summary points
+        return " ".join(summary)
+
+    def _generate_text_report(self) -> str:
+        """Generate a text format report.
+
+        Returns:
+            str: Text report
+        """
+        report = []
+
+        # Title and timestamp
+        report.append("==================================")
+        report.append("         AirJack Security Report         ")
+        report.append("==================================")
+        report.append("")
+
+        report.append(f"Date: {datetime.fromisoformat(self.report_data['timestamp']).strftime('%Y-%m-%d %H:%M:%S')}")
+        report.append(f"AirJack Version: {self.report_data['airjack_version']}")
+        report.append("")
+
+        # Summary
+        report.append("=== Summary ===")
+        report.append(self.report_data['summary'])
+        report.append("")
+
+        # Network scan results
+        report.append("=== Network Scan Results ===")
+        report.append(f"Total Networks Scanned: {self.report_data['networks_scanned']}")
+
+        if 'network_security_assessment' in self.report_data:
+            assessment = self.report_data['network_security_assessment']
+            report.append(f"WPA3 Networks: {assessment.get('wpa3_networks', 0)}")
+            report.append(f"WPA2 Networks: {assessment.get('wpa2_networks', 0)}")
+            report.append(f"Weak Security Networks: {assessment.get('weak_networks', 0)}")
+        report.append("")
+
+        # Target network
+        if self.report_data['target_network']:
+            target = self.report_data['target_network']
+            report.append("=== Target Network ===")
+            report.append(f"SSID: {target['ssid']}")
+            report.append(f"BSSID: {target['bssid']}")
+            report.append(f"Security: {target['security']}")
+            report.append(f"Channel: {target['channel']}")
+            report.append(f"WPA3: {'Yes' if target.get('is_wpa3', False) else 'No'}")
+            report.append("")
+
+        # Handshake capture
+        if self.report_data['capture_info']:
+            capture = self.report_data['capture_info']
+            report.append("=== Handshake Capture ===")
+            report.append(f"Capture Time: {datetime.fromisoformat(capture['capture_time']).strftime('%Y-%m-%d %H:%M:%S')}")
+            report.append(f"Duration: {capture['duration']:.2f} seconds")
+            report.append(f"Capture File: {capture['capture_file']}")
+            report.append(f"Hashcat File: {capture['hashcat_file']}")
+            report.append("")
+
+        # Cracking results
+        if self.report_data['cracking_info']:
+            cracking = self.report_data['cracking_info']
+            report.append("=== Password Cracking ===")
+            report.append(f"Method: {cracking['method']}")
+            report.append(f"Password Found: {'Yes' if cracking.get('password_found', False) else 'No'}")
+
+            if cracking.get('password_found', False):
+                report.append(f"Password: {cracking['password']}")
+                report.append(f"Time to Crack: {cracking.get('duration', 'N/A'):.2f} seconds")
+
+                if 'password_strength' in cracking:
+                    strength = cracking['password_strength']
+                    report.append("")
+                    report.append("=== Password Strength Assessment ===")
+                    report.append(f"Strength Score: {strength['score']}/5")
+                    report.append(f"Length: {strength['length']} characters")
+                    report.append(f"Character Types: {strength['char_types']}/4")
+                    report.append(f"Has Uppercase: {'Yes' if strength['has_uppercase'] else 'No'}")
+                    report.append(f"Has Lowercase: {'Yes' if strength['has_lowercase'] else 'No'}")
+                    report.append(f"Has Digits: {'Yes' if strength['has_digits'] else 'No'}")
+                    report.append(f"Has Special Characters: {'Yes' if strength['has_special'] else 'No'}")
+
+            report.append("")
+
+        # Recommendations
+        if self.report_data['recommendations']:
+            report.append("=== Security Recommendations ===")
+            for i, rec in enumerate(self.report_data['recommendations'], 1):
+                report.append(f"{i}. [{rec['severity']}] {rec['description']}")
+            report.append("")
+
+        # Footer
+        report.append("==================================")
+        report.append("This report is for educational purposes only.")
+        report.append("Only test networks you own or have permission to test.")
+        report.append("==================================")
+
+        return "\n".join(report)
+
+    def _generate_html_report(self) -> str:
+        """Generate an HTML format report.
+
+        Returns:
+            str: HTML report
+        """
+        # Basic HTML report template
+        html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AirJack Security Report</title>
+    <style>
+        body {{ font-family: Arial, sans-serif; line-height: 1.6; margin: 0; padding: 20px; color: #333; }}
+        h1, h2, h3 {{ color: #2c3e50; }}
+        h1 {{ border-bottom: 2px solid #3498db; padding-bottom: 10px; }}
+        h2 {{ border-bottom: 1px solid #bdc3c7; padding-bottom: 5px; margin-top: 30px; }}
+        .container {{ max-width: 800px; margin: 0 auto; }}
+        .summary {{ background-color: #f8f9fa; padding: 15px; border-left: 4px solid #3498db; margin: 20px 0; }}
+        table {{ border-collapse: collapse; width: 100%; margin: 20px 0; }}
+        th, td {{ text-align: left; padding: 12px 15px; border-bottom: 1px solid #ddd; }}
+        th {{ background-color: #f2f2f2; }}
+        tr:hover {{ background-color: #f5f5f5; }}
+        .recommendation {{ margin: 10px 0; padding: 10px; border-left: 4px solid #ddd; }}
+        .high {{ border-color: #e74c3c; }}
+        .medium {{ border-color: #f39c12; }}
+        .low {{ border-color: #3498db; }}
+        .footer {{ margin-top: 50px; text-align: center; font-size: 0.8em; color: #7f8c8d; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>AirJack Security Report</h1>
+
+        <p><strong>Date:</strong> {datetime.fromisoformat(self.report_data['timestamp']).strftime('%Y-%m-%d %H:%M:%S')}</p>
+        <p><strong>AirJack Version:</strong> {self.report_data['airjack_version']}</p>
+
+        <div class="summary">
+            <h3>Summary</h3>
+            <p>{self.report_data['summary']}</p>
+        </div>
+
+        <h2>Network Scan Results</h2>
+        <p><strong>Total Networks Scanned:</strong> {self.report_data['networks_scanned']}</p>
+        """
+
+        # Add network security assessment
+        if 'network_security_assessment' in self.report_data:
+            assessment = self.report_data['network_security_assessment']
+            html += f"""
+        <table>
+            <tr>
+                <th>Security Type</th>
+                <th>Count</th>
+            </tr>
+            <tr>
+                <td>WPA3 Networks</td>
+                <td>{assessment.get('wpa3_networks', 0)}</td>
+            </tr>
+            <tr>
+                <td>WPA2 Networks</td>
+                <td>{assessment.get('wpa2_networks', 0)}</td>
+            </tr>
+            <tr>
+                <td>Weak Security Networks</td>
+                <td>{assessment.get('weak_networks', 0)}</td>
+            </tr>
+        </table>
+            """
+
+        # Add target network
+        if self.report_data['target_network']:
+            target = self.report_data['target_network']
+            html += f"""
+        <h2>Target Network</h2>
+        <table>
+            <tr>
+                <th>Property</th>
+                <th>Value</th>
+            </tr>
+            <tr>
+                <td>SSID</td>
+                <td>{target['ssid']}</td>
+            </tr>
+            <tr>
+                <td>BSSID</td>
+                <td>{target['bssid']}</td>
+            </tr>
+            <tr>
+                <td>Security</td>
+                <td>{target['security']}</td>
+            </tr>
+            <tr>
+                <td>Channel</td>
+                <td>{target['channel']}</td>
+            </tr>
+            <tr>
+                <td>WPA3</td>
+                <td>{'Yes' if target.get('is_wpa3', False) else 'No'}</td>
+            </tr>
+        </table>
+            """
+
+        # Add handshake capture
+        if self.report_data['capture_info']:
+            capture = self.report_data['capture_info']
+            html += f"""
+        <h2>Handshake Capture</h2>
+        <table>
+            <tr>
+                <th>Property</th>
+                <th>Value</th>
+            </tr>
+            <tr>
+                <td>Capture Time</td>
+                <td>{datetime.fromisoformat(capture['capture_time']).strftime('%Y-%m-%d %H:%M:%S')}</td>
+            </tr>
+            <tr>
+                <td>Duration</td>
+                <td>{capture['duration']:.2f} seconds</td>
+            </tr>
+            <tr>
+                <td>Capture File</td>
+                <td>{capture['capture_file']}</td>
+            </tr>
+            <tr>
+                <td>Hashcat File</td>
+                <td>{capture['hashcat_file']}</td>
+            </tr>
+        </table>
+            """
+
+        # Add cracking results
+        if self.report_data['cracking_info']:
+            cracking = self.report_data['cracking_info']
+            html += f"""
+        <h2>Password Cracking</h2>
+        <table>
+            <tr>
+                <th>Property</th>
+                <th>Value</th>
+            </tr>
+            <tr>
+                <td>Method</td>
+                <td>{cracking['method']}</td>
+            </tr>
+            <tr>
+                <td>Password Found</td>
+                <td>{'Yes' if cracking.get('password_found', False) else 'No'}</td>
+            </tr>
+            """
+
+            if cracking.get('password_found', False):
+                html += f"""
+            <tr>
+                <td>Password</td>
+                <td>{cracking['password']}</td>
+            </tr>
+            <tr>
+                <td>Time to Crack</td>
+                <td>{cracking.get('duration', 'N/A'):.2f} seconds</td>
+            </tr>
+        </table>
+                """
+
+                # Add password strength if available
+                if 'password_strength' in cracking:
+                    strength = cracking['password_strength']
+                    html += f"""
+        <h2>Password Strength Assessment</h2>
+        <table>
+            <tr>
+                <th>Property</th>
+                <th>Value</th>
+            </tr>
+            <tr>
+                <td>Strength Score</td>
+                <td>{strength['score']}/5</td>
+            </tr>
+            <tr>
+                <td>Length</td>
+                <td>{strength['length']} characters</td>
+            </tr>
+            <tr>
+                <td>Character Types</td>
+                <td>{strength['char_types']}/4</td>
+            </tr>
+            <tr>
+                <td>Has Uppercase</td>
+                <td>{'Yes' if strength['has_uppercase'] else 'No'}</td>
+            </tr>
+            <tr>
+                <td>Has Lowercase</td>
+                <td>{'Yes' if strength['has_lowercase'] else 'No'}</td>
+            </tr>
+            <tr>
+                <td>Has Digits</td>
+                <td>{'Yes' if strength['has_digits'] else 'No'}</td>
+            </tr>
+            <tr>
+                <td>Has Special Characters</td>
+                <td>{'Yes' if strength['has_special'] else 'No'}</td>
+            </tr>
+        </table>
+                    """
+            else:
+                html += "</table>"
+
+        # Add recommendations
+        if self.report_data['recommendations']:
+            html += f"""
+        <h2>Security Recommendations</h2>
+            """
+
+            for rec in self.report_data['recommendations']:
+                severity_class = rec['severity'].lower()
+                html += f"""
+        <div class="recommendation {severity_class}">
+            <strong>[{rec['severity']}]</strong> {rec['description']}
+        </div>
+                """
+
+        # Footer
+        html += """
+        <div class="footer">
+            <p>This report is for educational purposes only.</p>
+            <p>Only test networks you own or have permission to test.</p>
+        </div>
+    </div>
+</body>
+</html>
+        """
+
+        return html
+
+
 class WiFiCracker:
     """Main class for WiFi security testing functionality."""
     
@@ -667,6 +1299,8 @@ class WiFiCracker:
         self.setup_tools()
         self.networks = []
         self.saved_ssid = None  # Track disconnected network for reconnection
+        self.cracked_password = None  # Set by _run_hashcat on a successful crack
+        self.crack_method = None      # Human-readable attack method for the report
         self.default_interface = detect_wifi_interface_mac()
         self.resolved_interface = None
 
@@ -1078,6 +1712,7 @@ class WiFiCracker:
                     'channel_object': chan_objs.get(ch),
                     'channel_number': ch if isinstance(ch, int) else '-',
                     'security': 'Unknown',
+                    'is_wpa3': False,
                 })
                 used.add(r['bssid'])
                 added += 1
@@ -1535,7 +2170,8 @@ class WiFiCracker:
                         'rssi': result.rssiValue(),
                         'channel_object': cw_channel,
                         'channel_number': cw_channel.channelNumber() if cw_channel else '-',
-                        'security': security
+                        'security': security,
+                        'is_wpa3': 'wpa3' in security.lower(),
                     }
                     self.networks.append(network_info)
                 except Exception as e:
@@ -2102,7 +2738,9 @@ class WiFiCracker:
                 return False
         else:
             method = int(self.args.mode)
-        
+
+        self.crack_method = {1: 'Dictionary', 2: 'Brute-force', 3: 'Manual'}.get(method, 'Unknown')
+
         # Get the wordlist or pattern
         if method == 1:  # Dictionary attack
             if self.args.wordlist is None:
@@ -2183,13 +2821,38 @@ class WiFiCracker:
                 # Return code 1 is often used by hashcat to indicate normal completion
                 self.log.error(f"Hashcat error (code {process.returncode}): {process.stderr}")
                 return False
-                
+
+            # On success, recover the cracked passphrase (if any) so the report
+            # can include and assess it.
+            self.cracked_password = self._extract_cracked_password()
             return True
-            
+
         except Exception as e:
             self.log.error(f"Error running hashcat: {e}")
             return False
-    
+
+    def _extract_cracked_password(self) -> Optional[str]:
+        """Return the cracked passphrase from hashcat's potfile, or None.
+
+        Queries ``hashcat -m 22000 <file> --show``. A 22000 line is
+        ``*``-separated and carries no ``:``; hashcat appends ``:<passphrase>``,
+        so everything after the first ``:`` is the passphrase (which may itself
+        contain ``:``).
+        """
+        try:
+            show = subprocess.run(
+                [self.hashcat_path, '-m', '22000', self.hashcat_file, '--show'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+            )
+        except Exception as e:
+            self.log.debug(f"Could not query hashcat for the cracked password: {e}")
+            return None
+        for line in show.stdout.splitlines():
+            line = line.strip()
+            if ':' in line:
+                return line.split(':', 1)[1]
+        return None
+
     def cleanup(self) -> None:
         """Clean up sensitive files."""
         if self.args.cleanup:
@@ -2233,16 +2896,34 @@ class WiFiCracker:
                     # Valid selection, break out of loop
                     break
 
+            # The report generator accumulates results across the run and is
+            # only written out at the end if --export-format was given.
+            report = ReportGenerator(self.args)
+            report.add_network_data(self.networks)
+
             # Capture handshake
             selected_network = self.networks[network_idx]
+            report.set_target_network(selected_network)
             self.log.info(f"Selected network: {selected_network['ssid']} ({selected_network['bssid']})")
 
+            capture_start = time.time()
             if not self.capture_network(selected_network['bssid'], selected_network['channel_object']):
                 return 1
+            report.add_capture_info(self.capture_file, self.hashcat_file, time.time() - capture_start)
 
             # Crack the capture
+            crack_start = time.time()
             if not self.crack_capture():
                 return 1
+            report.add_cracking_result(self.crack_method or 'Unknown',
+                                       self.cracked_password,
+                                       time.time() - crack_start)
+
+            # Write the security report (no-op unless --export-format is set).
+            try:
+                report.generate_report()
+            except Exception as e:
+                self.log.warning(f"Could not generate report: {e}")
 
             # Clean up if requested
             self.cleanup()
@@ -2321,6 +3002,13 @@ def setup_argparse() -> argparse.ArgumentParser:
                       help='Pattern for brute-force attack')
     parser.add_argument('-o', '--optimize', action='store_true',
                       help='Enable hashcat optimization (default: from config or disabled)')
+
+    # Reporting options
+    report_group = parser.add_argument_group('Reporting Options')
+    report_group.add_argument('--export-format', choices=['json', 'csv', 'txt', 'html'], default=None,
+                      help='Write a security report in the given format after the run')
+    report_group.add_argument('--report-path', default=None,
+                      help='Directory for the exported report (default: current directory)')
 
     # Misc options
     parser.add_argument('--auth-timeout', type=int, default=None,
