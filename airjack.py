@@ -674,6 +674,7 @@ class ReportGenerator:
         self.log = logging.getLogger('airjack')
         self.report_data = {
             'timestamp': datetime.now().isoformat(),
+            'dry_run': getattr(args, 'dry_run', False),
             'networks_scanned': 0,
             'target_network': {},
             'capture_info': {},
@@ -896,6 +897,7 @@ class ReportGenerator:
         """
         flat_data = {
             'timestamp': self.report_data['timestamp'],
+            'dry_run': self.report_data.get('dry_run', False),
             'airjack_version': self.report_data['airjack_version'],
             'networks_scanned': self.report_data['networks_scanned']
         }
@@ -971,6 +973,11 @@ class ReportGenerator:
         report.append("         AirJack Security Report         ")
         report.append("==================================")
         report.append("")
+
+        if self.report_data.get('dry_run'):
+            report.append("*** DRY RUN — simulated only. No handshake was captured and no")
+            report.append("    cracking was performed; capture/cracking figures are placeholders. ***")
+            report.append("")
 
         report.append(f"Date: {datetime.fromisoformat(self.report_data['timestamp']).strftime('%Y-%m-%d %H:%M:%S')}")
         report.append(f"AirJack Version: {self.report_data['airjack_version']}")
@@ -1087,6 +1094,7 @@ class ReportGenerator:
 <body>
     <div class="container">
         <h1>AirJack Security Report</h1>
+        {'<div class="recommendation high"><strong>DRY RUN</strong> — simulated only. No handshake was captured and no cracking was performed; capture/cracking figures below are placeholders.</div>' if self.report_data.get('dry_run') else ''}
 
         <p><strong>Date:</strong> {datetime.fromisoformat(self.report_data['timestamp']).strftime('%Y-%m-%d %H:%M:%S')}</p>
         <p><strong>AirJack Version:</strong> {self.report_data['airjack_version']}</p>
@@ -1161,7 +1169,7 @@ class ReportGenerator:
         if self.report_data['capture_info']:
             capture = self.report_data['capture_info']
             html += f"""
-        <h2>Handshake Capture</h2>
+        <h2>Handshake Capture{' (simulated — dry run)' if self.report_data.get('dry_run') else ''}</h2>
         <table>
             <tr>
                 <th>Property</th>
@@ -1190,7 +1198,7 @@ class ReportGenerator:
         if self.report_data['cracking_info']:
             cracking = self.report_data['cracking_info']
             html += f"""
-        <h2>Password Cracking</h2>
+        <h2>Password Cracking{' (simulated — dry run)' if self.report_data.get('dry_run') else ''}</h2>
         <table>
             <tr>
                 <th>Property</th>
@@ -1421,7 +1429,7 @@ class WiFiCracker:
         # 3. Smart detection (Homebrew-first, then manual builds)
         # 4. Hardcoded fallback defaults
 
-        # Capture backend selection: prefer explicit choice, otherwise auto preferring zizzania
+        # Capture backend selection: prefer explicit choice, otherwise auto preferring airsnare
         preferred_capture = (self.args.capture_tool.lower()
                              if getattr(self.args, 'capture_tool', None)
                              else None)
@@ -1455,11 +1463,6 @@ class WiFiCracker:
             self.log.error(f"Requested capture tool 'airsnare' not found at {self.capture_path}")
             if not self.args.ignore_missing:
                 sys.exit(1)
-
-        # If auto-selected airsnare because zizzania missing, log hint
-        if not preferred_capture and self.capture_tool != 'zizzania':
-            if not is_executable(z_path):
-                self.log.info("zizzania not found; falling back to airsnare. Build zizzania to use it by default.")
 
         if self.args.hashcat_path:
             self.hashcat_path = self.args.hashcat_path
@@ -3123,7 +3126,7 @@ def setup_argparse() -> argparse.ArgumentParser:
     parser.add_argument('--zizzania-path', default=None,
                       help='Path to zizzania executable (default: from config or ~/zizzania/src/zizzania)')
     parser.add_argument('--capture-tool', choices=['airsnare', 'zizzania'], default=None,
-                      help='Capture backend to use (default: auto; prefers zizzania if present)')
+                      help='Capture backend to use (default: auto; prefers airsnare if present)')
     
     # Network selection
     parser.add_argument('-i', '--interface', default=None,
