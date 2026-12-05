@@ -70,60 +70,104 @@ def get_wifi_interface():
     return stdout if stdout else DEFAULT_INTERFACE
 
 
+def _is_link_local(ip):
+    """True for an APIPA / self-assigned IPv4 (169.254.x.x).
+
+    macOS hands out a 169.254 address when association succeeds at layer 2 but
+    DHCP never completes — the classic symptom of a Wi-Fi card that is still
+    wedged in (or just left) RFMON. Such an address is NOT a usable connection.
+    """
+    return bool(ip) and ip.startswith("169.254.")
+
+
+def get_ipv4(interface):
+    """Return the interface's first non-loopback IPv4 address, or None."""
+    ifconfig_out, _, _ = run_command(f"ifconfig {interface}", check=False)
+    for line in ifconfig_out.split('\n'):
+        if 'inet ' in line and 'inet6' not in line:
+            parts = line.strip().split()
+            ip = parts[1]
+            if ip and ip != "127.0.0.1":
+                return ip
+    return None
+
+
 def is_monitor_mode(interface):
-    """Check if interface is in monitor mode"""
+    """Check whether the interface is in (or stuck in) monitor mode.
+
+    On macOS 15+/26 the proprietary Apple RFMON state set via CoreWLAN /
+    ``tcpdump -I`` is NOT reflected in ``ifconfig`` the way a Linux monitor
+    interface would be, so the textual grep below often misses it. We therefore
+    also treat a *wedged* interface — up and active, yet holding only a
+    self-assigned 169.254 address — as needing the monitor-mode recovery path,
+    because that is the state a left-over RFMON session leaves behind.
+    """
     stdout, _, _ = run_command(f"ifconfig {interface} | grep -i monitor", check=False)
-    
     if "monitor" in stdout.lower():
         print(f"[!] {interface} is in monitor mode")
         return True
-    
+
     # Additional check via media type
     stdout, _, _ = run_command(f"ifconfig {interface} | grep 'media:'", check=False)
     if "monitor" in stdout.lower():
         print(f"[!] {interface} is in monitor mode")
         return True
-    
+
+    # Heuristic for the hidden macOS RFMON wedge: active interface with only a
+    # link-local IPv4 address.
+    ifconfig_out, _, _ = run_command(f"ifconfig {interface}", check=False)
+    if "status: active" in ifconfig_out:
+        ip = get_ipv4(interface)
+        if _is_link_local(ip):
+            print(f"[!] {interface} is active but only has a self-assigned "
+                  f"address ({ip}) — likely stuck after monitor mode")
+            return True
+
     return False
 
 
 def is_connected(interface):
-    """Check if WiFi is already connected using multiple methods"""
-    
-    # Method 1: networksetup
+    """Check whether WiFi has a *usable* connection.
+
+    A self-assigned 169.254 address does not count as connected: it means DHCP
+    failed, which is what a stuck/post-RFMON interface looks like. Reporting it
+    as "connected" (the old behaviour) made the recovery tool exit with "no
+    action needed" and do nothing, leaving the user with a dead link.
+    """
+
+    # Method 1: networksetup association state, confirmed by a routable IPv4.
     stdout, _, code = run_command(f"networksetup -getairportnetwork {interface}", check=False)
-    
+
+    associated_ssid = None
     if code == 0 and "Current Wi-Fi Network:" in stdout:
         ssid = stdout.split("Current Wi-Fi Network:")[1].strip()
         if ssid and "not associated" not in ssid.lower():
-            print(f"[+] Already connected to: {ssid}")
-            return True
-    
-    # Method 2: ifconfig - check for inet address and status
-    ifconfig_out, _, _ = run_command(f"ifconfig {interface}", check=False)
-    
-    has_ip = "inet " in ifconfig_out and "127.0.0.1" not in ifconfig_out
-    is_active = "status: active" in ifconfig_out
-    
-    if has_ip and is_active:
-        # Extract IP
-        for line in ifconfig_out.split('\n'):
-            if 'inet ' in line and 'inet6' not in line:
-                ip = line.strip().split()[1]
-                
-                # Try to get SSID via wdutil
-                if Path(WDUTIL_PATH).exists():
-                    wdutil_out, _, _ = run_command(f"{WDUTIL_PATH} info", check=False)
-                    for wline in wdutil_out.split('\n'):
-                        if 'SSID' in wline and ':' in wline:
-                            ssid = wline.split(':')[1].strip()
-                            if ssid and ssid != "None":
-                                print(f"[+] Already connected to: {ssid} (IP: {ip})")
-                                return True
-                
-                print(f"[+] WiFi is active with IP: {ip}")
-                return True
-    
+            associated_ssid = ssid
+
+    ip = get_ipv4(interface)
+    is_active = "status: active" in run_command(f"ifconfig {interface}", check=False)[0]
+
+    if _is_link_local(ip):
+        print(f"[!] Only a self-assigned address ({ip}) — not a usable connection")
+        return False
+
+    if associated_ssid and ip:
+        print(f"[+] Already connected to: {associated_ssid} (IP: {ip})")
+        return True
+
+    # Method 2: a routable IPv4 on an active interface, SSID via wdutil if we can.
+    if ip and is_active:
+        if Path(WDUTIL_PATH).exists():
+            wdutil_out, _, _ = run_command(f"{WDUTIL_PATH} info", check=False)
+            for wline in wdutil_out.split('\n'):
+                if 'SSID' in wline and ':' in wline:
+                    ssid = wline.split(':')[1].strip()
+                    if ssid and ssid != "None":
+                        print(f"[+] Already connected to: {ssid} (IP: {ip})")
+                        return True
+        print(f"[+] WiFi is active with IP: {ip}")
+        return True
+
     return False
 
 
@@ -580,17 +624,29 @@ def main():
     
     # Try to connect
     print("\n[*] Attempting to connect...")
-    if not connect_to_network(interface):
-        print("\n[*] Connection failed. Manual steps:")
-        preferred = get_preferred_networks()
-        if preferred:
-            print(f"    1. Remove saved network: sudo security delete-generic-password -l '{preferred[0]}'")
-        print(f"    2. Reconnect: sudo ./connect.py -s \"SSID\" -p \"PASSWORD\"")
-    else:
+    if connect_to_network(interface):
         print("[*] Waiting for connection to establish...")
         time.sleep(8)
         check_connection(interface)
-    
+    else:
+        # First attempt failed. After RFMON the Wi-Fi daemon is often stuck in a
+        # -3900 state that only an airportd restart clears — try that, then retry
+        # once before giving up.
+        restart_airportd(interface)
+        preferred = get_preferred_networks(interface)
+        ssid_to_try = preferred[0] if preferred else None
+        if connect_to_network(interface, ssid=ssid_to_try):
+            print("[*] Waiting for connection to establish...")
+            time.sleep(8)
+            check_connection(interface)
+        else:
+            print("\n[*] Connection still failed. The Wi-Fi card may be wedged in")
+            print("    the proprietary macOS RFMON state, which a reboot clears.")
+            print("    Manual steps to try first:")
+            if preferred:
+                print(f"    1. Remove saved network: sudo security delete-generic-password -l '{preferred[0]}'")
+            print(f"    2. Reconnect: sudo ./connect.py -s \"SSID\" -p \"PASSWORD\"")
+
     print("\n[+] Done!")
 
 

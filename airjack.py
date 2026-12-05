@@ -65,6 +65,45 @@ from typing import List, Dict, Tuple, Optional, Any
 BASE_DIR = dirname(abspath(__file__))
 __version__ = "2.0.0"
 
+
+def _ensure_macos_frameworks() -> None:
+    """Re-exec with a system Python when the current one lacks CoreWLAN.
+
+    Running ``./airjack.py`` directly uses whatever ``python3`` the shebang
+    resolves to first on PATH — often a python.org/Homebrew build without the
+    PyObjC macOS frameworks, which then fails at ``import CoreWLAN``. The
+    ``./airjack`` launcher avoids this, but a direct call should not punish the
+    user: if a system interpreter (e.g. /usr/bin/python3) can import CoreWLAN,
+    transparently hand off to it. The AIRJACK_REEXEC sentinel prevents loops.
+    """
+    if os.environ.get("AIRJACK_REEXEC") == "1" or sys.platform != "darwin":
+        return
+    try:
+        import CoreWLAN  # noqa: F401  (probe only; real import is below)
+        return  # current interpreter already has the frameworks
+    except ImportError:
+        pass
+    for cand in ("/usr/bin/python3",):
+        if (not os.path.exists(cand)
+                or os.path.realpath(cand) == os.path.realpath(sys.executable)):
+            continue
+        try:
+            has_fw = subprocess.run(
+                [cand, "-c", "import CoreWLAN"],
+                capture_output=True, timeout=30).returncode == 0
+        except Exception:
+            has_fw = False
+        if has_fw:
+            script = abspath(__file__)
+            print(f"[INFO] '{sys.executable}' lacks the macOS Wi-Fi frameworks; "
+                  f"re-launching with {cand}...", flush=True)
+            env = dict(os.environ, AIRJACK_REEXEC="1")
+            os.execve(cand, [cand, script] + sys.argv[1:], env)
+    # No suitable interpreter found — fall through to the informative error.
+
+
+_ensure_macos_frameworks()
+
 try:
     import CoreWLAN
     import CoreLocation
@@ -82,7 +121,8 @@ except ImportError as e:
         print("1. You are using a non-system Python (e.g., from python.org or Homebrew)")
         print("2. You are not running on macOS")
         print("\nSolution:")
-        print("- Use the system Python: /usr/bin/python3")
+        print("- Easiest: start via the launcher instead: ./airjack")
+        print("- Or use the system Python directly: /usr/bin/python3 airjack.py")
         print("- Or install PyObjC to access macOS frameworks:")
         print("  pip3 install pyobjc-framework-CoreWLAN pyobjc-framework-CoreLocation")
         print("\nExample:")
@@ -210,6 +250,50 @@ def _parse_beacon(pkt):
     except Exception:
         rssi = None
     return bssid, ssid, channel, rssi
+
+
+# Upper bound for the capture wait, so a typo like "9999w" cannot wedge the
+# interface in RFMON for weeks. Two weeks is already far beyond any realistic
+# handshake-capture session.
+MAX_CAPTURE_SECONDS = 14 * 24 * 3600  # 2 weeks
+
+
+def parse_duration(text, default_unit="m"):
+    """Parse a human duration like "10m", "3h", "1d", "2w" into seconds.
+
+    A bare number is interpreted in ``default_unit`` (minutes by default), so
+    "10" means ten minutes. Accepts an optional single unit suffix:
+    s(econds), m(inutes), h(ours), d(ays), w(eeks). Case-insensitive, leading
+    "+" and surrounding whitespace are tolerated.
+
+    Returns the duration in seconds (clamped to [1, MAX_CAPTURE_SECONDS]), or
+    None if the input cannot be parsed.
+    """
+    if text is None:
+        return None
+    s = str(text).strip().lower().lstrip("+")
+    if not s:
+        return None
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    unit = default_unit
+    if s[-1] in units:
+        unit, s = s[-1], s[:-1].strip()
+    try:
+        value = float(s)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    seconds = int(round(value * units[unit]))
+    return max(1, min(seconds, MAX_CAPTURE_SECONDS))
+
+
+def format_duration(seconds):
+    """Render a second count as a compact human string (e.g. 600 -> "10m")."""
+    for unit, suffix in ((604800, "w"), (86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= unit and seconds % unit == 0:
+            return f"{seconds // unit}{suffix}"
+    return f"{seconds}s"
 
 
 def monitor_bssid_scan(interface="en0", channels=None, dwell=0.5, rounds=2,
@@ -498,8 +582,24 @@ def detect_wifi_interface_mac() -> Optional[str]:
 
 
 def list_wifi_interfaces_mac() -> List[str]:
-    """List Wi-Fi-capable interfaces on macOS."""
-    interfaces = []
+    """List Wi-Fi-capable interfaces on macOS.
+
+    CoreWLAN's own interface names come first (these are the only ones that can
+    actually be scanned via CoreWLAN), followed by Wi-Fi hardware ports from
+    networksetup, de-duplicated in order.
+    """
+    interfaces: List[str] = []
+
+    # CoreWLAN-known interfaces — authoritative for scanning.
+    try:
+        if platform.system() == "Darwin":
+            names = CoreWLAN.CWWiFiClient.sharedWiFiClient().interfaceNames()
+            for name in (names or []):
+                if name and name not in interfaces:
+                    interfaces.append(str(name))
+    except Exception:
+        pass
+
     try:
         output = subprocess.check_output(
             ["networksetup", "-listallhardwareports"], text=True
@@ -509,7 +609,8 @@ def list_wifi_interfaces_mac() -> List[str]:
             if "Hardware Port: Wi-Fi" in line or "Hardware Port: AirPort" in line:
                 if i + 1 < len(lines) and "Device:" in lines[i + 1]:
                     iface = lines[i + 1].split("Device:")[-1].strip()
-                    interfaces.append(iface)
+                    if iface and iface not in interfaces:
+                        interfaces.append(iface)
     except Exception:
         pass
     # Fallback: probe common names
@@ -521,6 +622,65 @@ def list_wifi_interfaces_mac() -> List[str]:
             except Exception:
                 continue
     return interfaces
+
+
+def list_interfaces_report() -> int:
+    """Print detected Wi-Fi interfaces and whether CoreWLAN can scan each.
+
+    A quick diagnostic so the user can confirm a card (e.g. a second adapter)
+    is recognised before running a full scan/capture. Returns a process exit
+    code (0 on success).
+    """
+    try:
+        client = CoreWLAN.CWWiFiClient.sharedWiFiClient()
+    except Exception:
+        client = None
+
+    cw_names = set()
+    default_name = None
+    if client is not None:
+        try:
+            cw_names = {str(n) for n in (client.interfaceNames() or [])}
+        except Exception:
+            cw_names = set()
+        try:
+            default_iface = client.interface()
+            default_name = default_iface.interfaceName() if default_iface else None
+        except Exception:
+            default_name = None
+
+    interfaces = list_wifi_interfaces_mac()
+    if not interfaces:
+        print("No Wi-Fi interfaces detected.")
+        return 1
+
+    print("\nDetected Wi-Fi interfaces:\n")
+    header = f"  {'Device':<8} {'CoreWLAN scan':<14} {'Current SSID':<24} Notes"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    for name in interfaces:
+        scannable = name in cw_names
+        ssid = ""
+        if scannable and client is not None:
+            try:
+                iface = client.interfaceWithName_(name)
+                ssid = (iface.ssid() if iface else None) or ""
+            except Exception:
+                ssid = ""
+        notes = []
+        if name == default_name:
+            notes.append("default")
+        if not scannable:
+            notes.append("not CoreWLAN-exposed (USB adapters often lack a macOS driver)")
+        print(f"  {name:<8} {'yes' if scannable else 'no':<14} "
+              f"{ssid:<24} {', '.join(notes)}")
+
+    print("\nNotes:")
+    print("  • 'CoreWLAN scan: yes' means the card can be scanned/associated via")
+    print("    CoreWLAN — pass it with  -i <device>  (e.g. -i en1).")
+    print("  • 'no' means CoreWLAN cannot see it; scanning it is not possible on")
+    print("    macOS without a native driver.")
+    return 0
 
 
 def is_executable(path: str) -> bool:
@@ -583,6 +743,7 @@ class ConfigManager:
             "capture_file": "capture.pcap",
             "hashcat_file": "capture.hc22000",
             "auth_timeout": "60",
+            "capture_timeout": "10m",
             "cleanup": "false",
         }
 
@@ -1319,6 +1480,8 @@ class WiFiCracker:
         self.setup_logging()
         self.setup_tools()
         self.networks = []
+        self._vendor_db = None  # Lazily loaded OUI->vendor map (oui-vendors.json)
+        self.scan_found_nothing = False  # True only on a genuinely empty scan
         self.saved_ssid = None  # Track disconnected network for reconnection
         self.cracked_password = None  # Set by _run_hashcat on a successful crack
         self.crack_method = None      # Human-readable attack method for the report
@@ -1369,6 +1532,24 @@ class WiFiCracker:
                 self.args.auth_timeout = int(self.config['auth_timeout'])
             else:
                 self.args.auth_timeout = 60  # Default timeout
+
+        # Capture wait time. Precedence: --wait > config capture_timeout > ask.
+        # A value supplied on the command line is validated now so a typo fails
+        # fast instead of silently falling back later. If nothing is given we
+        # leave self.capture_timeout None and prompt just before capturing.
+        self.capture_timeout = None
+        if self.args.wait is not None:
+            seconds = parse_duration(self.args.wait)
+            if seconds is None:
+                raise ValueError(
+                    f"Invalid --wait value '{self.args.wait}'. "
+                    "Use a duration like 10m, 3h, 1d or 2w.")
+            self.capture_timeout = seconds
+        elif self.config and self.config.get('capture_timeout'):
+            # Config may carry an old numeric (seconds) value or a new "10m"
+            # style string; parse_duration with a seconds default handles both.
+            self.capture_timeout = parse_duration(
+                self.config['capture_timeout'], default_unit="s")
 
         # Only apply config if available
         if self.config:
@@ -1515,6 +1696,33 @@ class WiFiCracker:
         self.log.debug(f"Using hcxpcapngtool: {self.hcxpcapngtool_path}")
         self.log.debug(f"Using capture backend ({self.capture_tool}): {self.capture_path}")
 
+    def _bind_cwlan_interface(self, name: Optional[str]) -> None:
+        """Point the CoreWLAN scan/association object at a specific device.
+
+        __init__ binds the system default interface; this re-binds to the
+        interface the user selected (``-i`` or interactive choice) so scanning
+        and association actually use that card on a multi-adapter machine. If
+        CoreWLAN does not know the name — e.g. a USB dongle with no native macOS
+        driver — the default binding is kept and the caller is warned, because
+        CoreWLAN cannot scan an interface it does not expose.
+        """
+        if not name:
+            return
+        try:
+            if self.cwlan_interface is not None \
+                    and self.cwlan_interface.interfaceName() == name:
+                return  # already bound to this device
+            iface = self.cwlan_client.interfaceWithName_(name)
+        except Exception:
+            iface = None
+        if iface is not None:
+            self.cwlan_interface = iface
+        else:
+            self.log.warning(
+                f"CoreWLAN does not expose interface '{name}' — it cannot be "
+                "used for scanning (USB Wi-Fi adapters often lack a native "
+                "macOS driver). Falling back to the default interface.")
+
     def resolve_interface(self) -> Optional[str]:
         """Determine which Wi-Fi interface to use (with interactive fallback)."""
         if self.resolved_interface:
@@ -1598,12 +1806,29 @@ class WiFiCracker:
         chan_list = sorted(set(channels)) if channels else None
 
         # Remember the current network so run()'s finally-block can reconnect.
-        try:
-            cur = self.cwlan_interface.ssid()
-            if cur and not self.saved_ssid:
+        # CoreWLAN's ssid() can momentarily return None right before/after a
+        # disassociate, so fall back to networksetup — otherwise saved_ssid stays
+        # empty and the finally-block silently skips the reconnect, leaving the
+        # user offline until they recover the interface by hand.
+        if not self.saved_ssid:
+            try:
+                cur = self.cwlan_interface.ssid()
+            except Exception:
+                cur = None
+            if not cur:
+                try:
+                    out = subprocess.run(
+                        ["networksetup", "-getairportnetwork", iface_name],
+                        capture_output=True, text=True, timeout=5).stdout
+                    marker = "Current Wi-Fi Network:"
+                    if marker in out:
+                        name = out.split(marker, 1)[1].strip()
+                        if name and "not associated" not in name.lower():
+                            cur = name
+                except Exception:
+                    cur = None
+            if cur:
                 self.saved_ssid = cur
-        except Exception:
-            pass
 
         # 1) In-process attempt — only worth trying (it disassociates Wi-Fi and
         # spins up tcpdump) when RFMON can actually succeed unprivileged: we are
@@ -1921,6 +2146,69 @@ class WiFiCracker:
             self.log.error(f"Error disconnecting: {e}")
             return False, None
 
+    def _recover_wedged_interface(self) -> bool:
+        """Try to bring the Wi-Fi card back from a stuck RFMON/wedged state.
+
+        On macOS 15+/26 a monitor-mode session can leave the interface wedged so
+        that CoreWLAN scans return nothing. A power cycle clears a soft wedge; a
+        stuck airportd needs a daemon restart (root). Returns True if at least
+        one recovery action ran, so the caller knows a rescan is worth trying.
+
+        Root steps run only when sudo is already available without an
+        interactive prompt, or the user agrees to authenticate when asked —
+        otherwise we fall back to the power cycle alone and never block startup.
+        """
+        iface = self.resolve_interface() or "en0"
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        acted = False
+
+        # 1) Power-cycle Wi-Fi — needs no root and usually clears a soft wedge.
+        try:
+            self.log.info(f"Power-cycling Wi-Fi on {iface}...")
+            subprocess.run(["networksetup", "-setairportpower", iface, "off"],
+                           capture_output=True, timeout=10)
+            sleep(2)
+            subprocess.run(["networksetup", "-setairportpower", iface, "on"],
+                           capture_output=True, timeout=10)
+            sleep(3)
+            acted = True
+        except Exception as e:
+            self.log.debug(f"Power cycle failed: {e}")
+
+        # 2) Stronger steps (clear the monitor mediaopt flag, restart airportd)
+        # need root. Use cached sudo silently; only prompt if the user agrees.
+        have_sudo = is_root
+        if not is_root:
+            try:
+                if subprocess.run(["sudo", "-n", "true"],
+                                  capture_output=True).returncode == 0:
+                    have_sudo = True
+                else:
+                    self.log.info("Deeper recovery (airportd restart) needs sudo.")
+                    have_sudo = subprocess.run(["sudo", "-v"]).returncode == 0
+            except Exception:
+                have_sudo = False
+
+        if have_sudo:
+            prefix = [] if is_root else ["sudo", "-n"]
+            try:
+                # Harmless if the flag was never set; needs root either way.
+                subprocess.run(prefix + ["ifconfig", iface, "-mediaopt", "monitor"],
+                               capture_output=True, timeout=10)
+                subprocess.run(prefix + ["killall", "airportd"],
+                               capture_output=True, timeout=10)
+                sleep(4)  # give launchd time to respawn airportd
+                subprocess.run(["networksetup", "-setairportpower", iface, "on"],
+                               capture_output=True, timeout=10)
+                sleep(3)
+                acted = True
+            except Exception as e:
+                self.log.debug(f"airportd restart failed: {e}")
+
+        if not acted:
+            self.log.warning("Could not run any recovery step automatically.")
+        return acted
+
     def reconnect_to_network(self, ssid: str) -> bool:
         """Reconnect to a specific WiFi network after capture.
 
@@ -2075,6 +2363,54 @@ class WiFiCracker:
             return f"[yellow]{rssi}[/]"
         return f"[red]{rssi}[/]"
 
+    def _load_vendor_db(self) -> dict:
+        """Load and cache the OUI->vendor map from oui-vendors.json (repo-local).
+
+        The file maps 24-bit OUIs ("XX:XX:XX" -> vendor) at the top level, with
+        finer 28-/36-bit sub-block owners under "_prefixes" keyed by uppercase
+        hex nibbles. Returns an empty dict if the file is missing or unreadable,
+        so vendor display degrades gracefully to a blank column.
+        """
+        if self._vendor_db is not None:
+            return self._vendor_db
+        path = join(BASE_DIR, 'oui-vendors.json')
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                self._vendor_db = json.load(f)
+        except Exception as e:
+            self.log.debug(f"Vendor DB unavailable ({path}): {e}")
+            self._vendor_db = {}
+        return self._vendor_db
+
+    def _lookup_vendor(self, bssid) -> str:
+        """Resolve a BSSID/MAC to its vendor, longest registered prefix first.
+
+        Tries the 36-bit (9 nibbles) and 28-bit (7 nibbles) sub-block tables
+        before falling back to the 24-bit OUI, matching how the IEEE registers
+        MA-S/MA-M/MA-L blocks. Returns "" when nothing matches.
+        """
+        if not bssid:
+            return ""
+        db = self._load_vendor_db()
+        if not db:
+            return ""
+        hexs = re.sub(r'[^0-9A-Fa-f]', '', str(bssid)).upper()
+        if len(hexs) < 6:
+            return ""
+        prefixes = db.get("_prefixes", {})
+        for width in (9, 7):
+            if len(hexs) >= width:
+                vendor = prefixes.get(hexs[:width])
+                if vendor:
+                    return vendor
+        return db.get(f"{hexs[0:2]}:{hexs[2:4]}:{hexs[4:6]}", "")
+
+    @staticmethod
+    def _shorten(text: str, limit: int = 22) -> str:
+        """Trim a vendor name for table display without breaking layout."""
+        text = text or ""
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
     def _print_network_table(self) -> None:
         """Render the (already sorted) scanned networks.
 
@@ -2083,21 +2419,24 @@ class WiFiCracker:
         """
         if self.console is not None:
             rt = RichTable(title="Available Networks", header_style="bold cyan")
-            for col in ("#", "Name", "BSSID", "RSSI", "Ch", "Security", "WPA3"):
+            for col in ("#", "Name", "BSSID", "Vendor", "RSSI", "Ch", "Security", "WPA3"):
                 rt.add_column(col)
             for i, n in enumerate(self.networks):
                 rt.add_row(
                     str(i + 1), str(n['ssid']), str(n['bssid']),
+                    self._shorten(self._lookup_vendor(n['bssid'])),
                     self._rssi_rich_markup(n['rssi']),
                     str(n['channel_number']), str(n['security']),
                     "[green]✓[/]" if n.get('is_wpa3') else "[dim]—[/]",
                 )
             self.console.print(rt)
         else:
-            table = PrettyTable(['Number', 'Name', 'BSSID', 'RSSI', 'Channel', 'Security', 'WPA3'])
+            table = PrettyTable(['Number', 'Name', 'BSSID', 'Vendor', 'RSSI', 'Channel', 'Security', 'WPA3'])
             for i, n in enumerate(self.networks):
                 table.add_row([
-                    i + 1, n['ssid'], n['bssid'], self.colorize_rssi(n['rssi']),
+                    i + 1, n['ssid'], n['bssid'],
+                    self._shorten(self._lookup_vendor(n['bssid'])),
+                    self.colorize_rssi(n['rssi']),
                     n['channel_number'], n['security'],
                     '✓' if n.get('is_wpa3') else '-',
                 ])
@@ -2109,7 +2448,18 @@ class WiFiCracker:
         Returns:
             bool: True if successful, False otherwise
         """
+        # Make sure the CoreWLAN scan runs on the selected interface, not just
+        # the system default — this is what lets -i / the interactive choice
+        # take effect for scanning on a multi-adapter machine.
+        self._bind_cwlan_interface(self.resolve_interface())
+
         self.log.info("Scanning for networks...")
+
+        # Reset each scan: set True only when the scan actually completed and
+        # found zero networks (the signal that the card may be wedged). User
+        # cancellations and the "interface busy / declined" paths must NOT set
+        # it, so startup recovery does not tear down a working connection.
+        self.scan_found_nothing = False
 
         # Scan for networks
         try:
@@ -2265,6 +2615,7 @@ class WiFiCracker:
                 if self._is_macos_15_plus():
                     self.log.error("Monitor-mode recovery returned nothing — make sure "
                                    "Wi-Fi is on, then re-run (it needs sudo).")
+                self.scan_found_nothing = True
                 return False
 
             # Sort by RSSI descending; guard against None (some entries return None
@@ -2280,6 +2631,7 @@ class WiFiCracker:
             return True
         else:
             self.log.error("No networks found or an error occurred.")
+            self.scan_found_nothing = True
             return False
     
     def select_network(self) -> int:
@@ -2349,11 +2701,26 @@ class WiFiCracker:
         return None
 
     @staticmethod
-    def _capture_status(clients_seen, deauth_sent: int, handshake_found: bool) -> str:
-        """Build the live status description for the capture progress line."""
-        return (f"Waiting for handshake — clients {len(clients_seen)} · "
-                f"deauth {deauth_sent} · handshake "
-                f"{'yes' if handshake_found else 'no'}")
+    def _capture_status(clients_seen, deauth_sent: int, handshake_found: bool,
+                        remaining: float = None) -> str:
+        """Build the live status description for the capture progress line.
+
+        When *remaining* seconds are given, show the time left against the
+        chosen wait so the user sees the capture is actively counting down.
+        """
+        status = (f"Waiting for handshake — clients {len(clients_seen)} · "
+                  f"deauth {deauth_sent} · handshake "
+                  f"{'yes' if handshake_found else 'no'}")
+        if remaining is not None and remaining > 0:
+            r = int(remaining)
+            if r >= 3600:
+                left = f"{r // 3600}h{(r % 3600) // 60:02d}m"
+            elif r >= 60:
+                left = f"{r // 60}m{r % 60:02d}s"
+            else:
+                left = f"{r}s"
+            status += f" · {left} left"
+        return status
 
     def _terminate_capture_process(self, process) -> None:
         """Tear down the capture subprocess *and its whole process group*.
@@ -2403,6 +2770,47 @@ class WiFiCracker:
         except Exception:
             pass
 
+    def _resolve_capture_timeout(self) -> int:
+        """Return the capture wait time in seconds, asking the user if needed.
+
+        Precedence: --wait / config (already resolved into self.capture_timeout)
+        wins silently. Otherwise, on an interactive terminal, offer a short
+        preset prompt defaulting to 10 minutes. When there is no TTY (piped or
+        scripted run) fall back to the 10-minute default without prompting.
+        """
+        if self.capture_timeout is not None:
+            return self.capture_timeout
+
+        default_seconds = 600  # 10 minutes
+        if not sys.stdin.isatty():
+            self.capture_timeout = default_seconds
+            return default_seconds
+
+        print("\nHow long should we wait for a handshake?")
+        print("  Presets: 10m (default)  3h  1d  2w  — or type your own (e.g. 45m, 2h)")
+        try:
+            raw = input("Wait time [10m]: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            raw = ""
+
+        if not raw:
+            seconds = default_seconds
+        else:
+            seconds = parse_duration(raw)
+            while seconds is None:
+                try:
+                    raw = input("Could not parse that. Try e.g. 10m, 3h, 1d, 2w [10m]: ").strip()
+                except (KeyboardInterrupt, EOFError):
+                    raw = ""
+                if not raw:
+                    seconds = default_seconds
+                    break
+                seconds = parse_duration(raw)
+
+        self.capture_timeout = seconds
+        self.log.info(f"Will wait up to {format_duration(seconds)} for a handshake.")
+        return seconds
+
     def capture_network(self, bssid: str, channel) -> bool:
         """Capture a WPA/WPA2 handshake for the selected network.
 
@@ -2437,6 +2845,10 @@ class WiFiCracker:
         Returns:
             True if a handshake was captured and converted successfully.
         """
+        # Ask for / resolve the handshake wait time while we are still
+        # associated and the terminal is calm — before RFMON takes over.
+        capture_timeout_seconds = self._resolve_capture_timeout()
+
         clean_home = None   # temp HOME for airsnare passive mode; removed in finally
         try:
             # Step 1: Disassociate.  CoreWLAN requires the interface to be
@@ -2630,14 +3042,20 @@ class WiFiCracker:
                 reader.start()
 
                 # Session state for diagnostics and early-exit decisions.
-                timeout_seconds = 600   # 10-minute cap; configurable in future
+                timeout_seconds = capture_timeout_seconds
                 start_time = time.time()
                 clients_seen: set = set()
                 deauth_sent = 0
                 handshake_found = False
                 rc_conflict = False   # airsnare rc/-n deauth conflict seen?
+                bss_seen = False      # did RFMON ever see the target AP's beacons?
+                health_warned = False # one-shot "no beacons yet" warning fired?
+                # If the AP's own beacons never show up within this window, RFMON
+                # almost certainly failed to tune to the target channel (the usual
+                # cause of a capture that waits the whole timeout seeing nothing).
+                health_deadline = 60  # seconds
 
-                print(f"[INFO] Capture timeout: {timeout_seconds // 60} minutes\n")
+                print(f"[INFO] Capture timeout: {format_duration(timeout_seconds)}\n")
 
                 # Optional live status (spinner + counters + elapsed). When rich
                 # is absent, progress is None and emit() falls back to plain
@@ -2649,8 +3067,15 @@ class WiFiCracker:
                 if progress is not None:
                     progress.start()
                     task_id = progress.add_task(
-                        self._capture_status(clients_seen, deauth_sent, handshake_found)
+                        self._capture_status(clients_seen, deauth_sent,
+                                             handshake_found, timeout_seconds)
                     )
+                else:
+                    # Without rich there is no live spinner, so announce the wait
+                    # explicitly and emit a periodic heartbeat (below) instead.
+                    print(f"[INFO] Waiting for a handshake "
+                          f"(up to {format_duration(timeout_seconds)})...")
+                last_heartbeat = 0.0  # seconds-elapsed of the last plain heartbeat
 
                 def emit(text: str = "") -> None:
                     # markup/highlight off: backend lines contain '[' and ':'
@@ -2664,15 +3089,39 @@ class WiFiCracker:
                 # queue.get(timeout=0.5) blocks for at most 0.5 s, so the elapsed
                 # check fires every half-second even when AirSnare is quiet.
                 while True:
+                    elapsed = time.time() - start_time
+                    remaining = timeout_seconds - elapsed
                     if progress is not None:
                         progress.update(
                             task_id,
                             description=self._capture_status(
-                                clients_seen, deauth_sent, handshake_found),
+                                clients_seen, deauth_sent, handshake_found,
+                                remaining),
                         )
-                    elapsed = time.time() - start_time
+                    elif elapsed - last_heartbeat >= 30:
+                        # Plain-text fallback: a line every ~30 s so the user
+                        # sees the capture is still alive and counting down.
+                        last_heartbeat = elapsed
+                        print(self._capture_status(
+                            clients_seen, deauth_sent, handshake_found, remaining))
+
+                    # Early health check: with RFMON tuned to the right channel
+                    # the AP's beacons produce a "BSS discovered" line within
+                    # seconds. If none has appeared after health_deadline, the
+                    # monitor-mode tune almost certainly did not take — warn once
+                    # instead of silently burning the whole timeout.
+                    if (not bss_seen and not health_warned
+                            and elapsed > health_deadline):
+                        health_warned = True
+                        emit(f"\n⚠️  No beacons from the target AP after "
+                             f"{int(elapsed)}s — monitor mode may not have tuned "
+                             "to the right channel.")
+                        emit("   This is a known macOS RFMON quirk, not the wait "
+                             "time you chose. If nothing appears soon, press "
+                             "Ctrl+C and re-run (select the network again).")
+
                     if elapsed > timeout_seconds:
-                        emit(f"\n[TIMEOUT] Capture exceeded {timeout_seconds // 60} minutes")
+                        emit(f"\n[TIMEOUT] Capture exceeded {format_duration(timeout_seconds)}")
                         emit("\n" + "="*70)
                         emit("Diagnostics:")
                         emit("="*70)
@@ -2680,7 +3129,16 @@ class WiFiCracker:
                         emit(f"  • Deauth frames sent: {deauth_sent}")
                         emit(f"  • Handshake captured: {handshake_found}")
 
-                        if deauth_sent == 0 and self.args.deauth:
+                        emit(f"  • Target AP beacons seen: {bss_seen}")
+
+                        if not bss_seen:
+                            emit("\n⚠️  WARNING: The target AP's beacons were never seen!")
+                            emit("  Monitor mode most likely failed to tune to the")
+                            emit("  channel — the capture ran but heard nothing. This is")
+                            emit("  a macOS RFMON quirk and is unrelated to the wait time.")
+                            emit("  Fix: re-run and select the network again; if it keeps")
+                            emit("  happening, power-cycle Wi-Fi or reboot to reset the card.")
+                        elif deauth_sent == 0 and self.args.deauth:
                             emit("\n⚠️  WARNING: No deauth frames were sent!")
                             emit("  Possible causes:")
                             emit("  1. AirSnare lacks permissions for packet injection")
@@ -2736,7 +3194,14 @@ class WiFiCracker:
                     # "[+] New client AA:BB:CC:DD:EE:FF @ CC:DD:... $'SSID'"
                     # dissector.c: zz_info("New client %s @ %s $'%s'", station, bssid, ssid)
                     # parts[3] is the station MAC address.
+                    # "[+] BSS discovered AA:BB:CC:DD:EE:FF $'SSID'" — proves
+                    # RFMON is capturing the AP's beacons on the right channel.
+                    if 'BSS discovered' in line:
+                        bss_seen = True
+
+                    # "[+] New client AA:BB:CC:DD:EE:FF @ CC:DD:... $'SSID'"
                     if 'New client' in line:
+                        bss_seen = True  # a client implies we are on the AP too
                         parts = line.split()
                         if len(parts) >= 4:
                             clients_seen.add(parts[3])
@@ -3029,8 +3494,21 @@ class WiFiCracker:
                 return 1
 
             # Scan for networks (with retry loop)
+            recovered_wedged = False  # attempt interface recovery at most once
             while True:
                 if not self.scan_networks():
+                    # On macOS 15+/26 an empty scan is often not "no networks in
+                    # range" but a Wi-Fi card left wedged in RFMON by an earlier
+                    # run. Try to unwedge it once and rescan before giving up.
+                    if (self.scan_found_nothing and not recovered_wedged
+                            and self._is_macos_15_plus()):
+                        recovered_wedged = True
+                        self.log.warning(
+                            "Scan returned nothing — the Wi-Fi interface may be "
+                            "stuck in monitor mode from a previous run.")
+                        if self._recover_wedged_interface():
+                            self.log.info("Recovery attempted — rescanning...")
+                            continue
                     return 1
 
                 # Select a network
@@ -3132,6 +3610,9 @@ def setup_argparse() -> argparse.ArgumentParser:
     # Network selection
     parser.add_argument('-i', '--interface', default=None,
                       help='Network interface to use (default: from config or auto-detect)')
+    parser.add_argument('-L', '--list-interfaces', action='store_true',
+                      help='List detected Wi-Fi interfaces (and whether each is '
+                           'CoreWLAN-scannable), then exit')
     parser.add_argument('-n', '--network-index', type=int, default=None,
                       help='Select network by index (skips interactive selection)')
 
@@ -3142,6 +3623,9 @@ def setup_argparse() -> argparse.ArgumentParser:
                       help='Output capture file (default: from config or capture.pcap)')
     parser.add_argument('--hashcat-file', default=None,
                       help='Output hashcat file (default: from config or capture.hc22000)')
+    parser.add_argument('--wait', default=None, metavar='DURATION',
+                      help='How long to wait for a handshake, e.g. 10m, 3h, 1d, 2w '
+                           '(default: ask interactively; falls back to config or 10m)')
     
     # Cracking options
     parser.add_argument('-m', '--mode', type=int, choices=[1, 2, 3], default=None,
@@ -3196,6 +3680,10 @@ def main() -> int:
     # single JSON line for the parent process. Handled before anything prints.
     if getattr(args, 'mon_bssid_scan', False):
         return _run_mon_bssid_scan_cli(args)
+
+    # Quick diagnostic: list interfaces and exit (no location prompt, no scan).
+    if getattr(args, 'list_interfaces', False):
+        return list_interfaces_report()
 
     # Handle config file creation if requested
     if args.create_config:
