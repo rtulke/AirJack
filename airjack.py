@@ -103,6 +103,7 @@ try:
     from rich.console import Console
     from rich.panel import Panel
     from rich.table import Table as RichTable
+    from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
     _RICH_AVAILABLE = True
 except ImportError:
     _RICH_AVAILABLE = False
@@ -2323,6 +2324,34 @@ class WiFiCracker:
             self.log.error("\nInvalid input or interrupted.")
             return -1
     
+    def _capture_progress(self):
+        """Return a started-on-demand Progress for the live capture status, or None.
+
+        With rich available this is a Progress showing a spinner, a counter
+        description and elapsed time; the backend's output is printed through
+        ``progress.console`` so it scrolls above the live line. Without rich it
+        returns None and the caller falls back to plain print() — behaviour
+        identical to before the rich UI was added. The caller owns the
+        lifecycle (start/stop), so stop() is guaranteed from the capture
+        teardown's finally block.
+        """
+        if self.console is not None:
+            return Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                TimeElapsedColumn(),
+                console=self.console,
+                transient=False,
+            )
+        return None
+
+    @staticmethod
+    def _capture_status(clients_seen, deauth_sent: int, handshake_found: bool) -> str:
+        """Build the live status description for the capture progress line."""
+        return (f"Waiting for handshake — clients {len(clients_seen)} · "
+                f"deauth {deauth_sent} · handshake "
+                f"{'yes' if handshake_found else 'no'}")
+
     def _terminate_capture_process(self, process) -> None:
         """Tear down the capture subprocess *and its whole process group*.
 
@@ -2553,6 +2582,7 @@ class WiFiCracker:
             # the finally below (which tears down the capture group) instead of
             # killing us outright and orphaning the backend in monitor mode.
             process = None
+            progress = None   # optional rich live status; stopped in finally
             prev_sigterm = signal.getsignal(signal.SIGTERM)
 
             def _sigterm_handler(signum, frame):
@@ -2597,41 +2627,68 @@ class WiFiCracker:
 
                 print(f"[INFO] Capture timeout: {timeout_seconds // 60} minutes\n")
 
+                # Optional live status (spinner + counters + elapsed). When rich
+                # is absent, progress is None and emit() falls back to plain
+                # print(), so output is identical to before. progress.stop() is
+                # called from the finally block, guaranteeing cleanup on every
+                # exit path (EOF, timeout, Ctrl-C/SIGTERM, unexpected exception).
+                progress = self._capture_progress()
+                task_id = None
+                if progress is not None:
+                    progress.start()
+                    task_id = progress.add_task(
+                        self._capture_status(clients_seen, deauth_sent, handshake_found)
+                    )
+
+                def emit(text: str = "") -> None:
+                    # markup/highlight off: backend lines contain '[' and ':'
+                    # which rich would otherwise try to parse as markup.
+                    if progress is not None:
+                        progress.console.print(text, markup=False, highlight=False)
+                    else:
+                        print(text)
+
                 # Main output/timeout loop.
                 # queue.get(timeout=0.5) blocks for at most 0.5 s, so the elapsed
                 # check fires every half-second even when AirSnare is quiet.
                 while True:
+                    if progress is not None:
+                        progress.update(
+                            task_id,
+                            description=self._capture_status(
+                                clients_seen, deauth_sent, handshake_found),
+                        )
                     elapsed = time.time() - start_time
                     if elapsed > timeout_seconds:
-                        print(f"\n[TIMEOUT] Capture exceeded {timeout_seconds // 60} minutes")
-                        print("\n" + "="*70)
-                        print("Diagnostics:")
-                        print("="*70)
-                        print(f"  • Clients discovered: {len(clients_seen)}")
-                        print(f"  • Deauth frames sent: {deauth_sent}")
-                        print(f"  • Handshake captured: {handshake_found}")
+                        emit(f"\n[TIMEOUT] Capture exceeded {timeout_seconds // 60} minutes")
+                        emit("\n" + "="*70)
+                        emit("Diagnostics:")
+                        emit("="*70)
+                        emit(f"  • Clients discovered: {len(clients_seen)}")
+                        emit(f"  • Deauth frames sent: {deauth_sent}")
+                        emit(f"  • Handshake captured: {handshake_found}")
 
                         if deauth_sent == 0 and self.args.deauth:
-                            print("\n⚠️  WARNING: No deauth frames were sent!")
-                            print("  Possible causes:")
-                            print("  1. AirSnare lacks permissions for packet injection")
-                            print("  2. macOS interface doesn't support injection")
-                            print("  3. Clients are not responding to deauth")
+                            emit("\n⚠️  WARNING: No deauth frames were sent!")
+                            emit("  Possible causes:")
+                            emit("  1. AirSnare lacks permissions for packet injection")
+                            emit("  2. macOS interface doesn't support injection")
+                            emit("  3. Clients are not responding to deauth")
                         elif len(clients_seen) == 0:
-                            print("\n⚠️  WARNING: No clients discovered!")
-                            print("  The network may have no active clients")
+                            emit("\n⚠️  WARNING: No clients discovered!")
+                            emit("  The network may have no active clients")
                         else:
-                            print("\n⚠️  Clients seen but no handshake captured")
-                            print("  Possible causes:")
-                            print("  1. Clients are not reconnecting")
-                            print("  2. Handshake packets are being missed")
-                            print("  3. Network uses WPA3-only (not supported)")
+                            emit("\n⚠️  Clients seen but no handshake captured")
+                            emit("  Possible causes:")
+                            emit("  1. Clients are not reconnecting")
+                            emit("  2. Handshake packets are being missed")
+                            emit("  3. Network uses WPA3-only (not supported)")
 
-                        print("\nRecommendations:")
-                        print("  • Try again during peak hours (more client activity)")
-                        print("  • Ensure you're close to the access point")
-                        print("  • Check if network is WPA2 (not WPA3-only)")
-                        print("="*70)
+                        emit("\nRecommendations:")
+                        emit("  • Try again during peak hours (more client activity)")
+                        emit("  • Ensure you're close to the access point")
+                        emit("  • Check if network is WPA2 (not WPA3-only)")
+                        emit("="*70)
 
                         # Teardown is handled by the finally block below.
                         return False
@@ -2650,7 +2707,7 @@ class WiFiCracker:
                         break
 
                     line = raw_line.rstrip()
-                    print(f"[{self.capture_tool}] {line}")
+                    emit(f"[{self.capture_tool}] {line}")
 
                     # --- Parse AirSnare diagnostic output ---
                     #
@@ -2683,16 +2740,16 @@ class WiFiCracker:
                     # dissector.c: zz_info("^_^ Full handshake ...") / zz_info("^_^ PMKID ...")
                     elif '^_^ Full handshake' in line or '^_^ PMKID' in line:
                         handshake_found = True
-                        print("\n✓ HANDSHAKE CAPTURED! Finishing capture...")
+                        emit("\n✓ HANDSHAKE CAPTURED! Finishing capture...")
 
                     # "[!] Packet injection failed (...) — built-in Wi-Fi adapters on macOS
                     #      do not support monitor-mode injection; use passive mode (-n) or
                     #      an external USB adapter"
                     # killer.c: zz_error() on pcap_inject() failure
                     elif 'Packet injection failed' in line:
-                        print("\n⚠️  Packet injection not supported on this adapter.")
-                        print("   Use passive mode (remove -d flag) or an external USB Wi-Fi adapter.")
-                        print("   See: https://github.com/rtulke/airsnare#packet-injection-deauth")
+                        emit("\n⚠️  Packet injection not supported on this adapter.")
+                        emit("   Use passive mode (remove -d flag) or an external USB Wi-Fi adapter.")
+                        emit("   See: https://github.com/rtulke/airsnare#packet-injection-deauth")
 
                 # AirSnare exited normally (EOF on stdout).
                 return_code = process.wait()
@@ -2711,6 +2768,8 @@ class WiFiCracker:
                 # first, then kill the whole capture process group so neither
                 # sudo nor the backend is left behind with the interface stuck
                 # in monitor mode.
+                if progress is not None:
+                    progress.stop()
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 self._terminate_capture_process(process)
 
@@ -2857,15 +2916,28 @@ class WiFiCracker:
         """
         if self.args.verbose:
             self.log.debug(f"Running command: {' '.join(cmd)}")
-            
-        try:
-            process = subprocess.run(
+
+        def _invoke():
+            # In verbose mode hashcat streams its own live status to the
+            # terminal (stdout=None), so no spinner is drawn over it. Otherwise
+            # stdout is captured and the run is silent — show progress feedback.
+            return subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE if not self.args.verbose else None,
                 stderr=subprocess.PIPE,
                 text=True
             )
-            
+
+        try:
+            if not self.args.verbose and self.console is not None:
+                # Spinner animates in a background thread while run() blocks.
+                with self.console.status("[cyan]Running hashcat…[/]", spinner="dots"):
+                    process = _invoke()
+            else:
+                if not self.args.verbose:
+                    self.log.info("Running hashcat; this may take a while...")
+                process = _invoke()
+
             if process.returncode != 0 and process.returncode != 1:
                 # Return code 1 is often used by hashcat to indicate normal completion
                 self.log.error(f"Hashcat error (code {process.returncode}): {process.stderr}")
