@@ -2434,6 +2434,7 @@ class WiFiCracker:
         Returns:
             True if a handshake was captured and converted successfully.
         """
+        clean_home = None   # temp HOME for airsnare passive mode; removed in finally
         try:
             # Step 1: Disassociate.  CoreWLAN requires the interface to be
             # disassociated before setWLANChannel_error_() can change the channel.
@@ -2536,15 +2537,21 @@ class WiFiCracker:
                 if pass_channel:
                     cmd.extend(['-c', str(channel_number)])
                 if not self.args.deauth:
-                    # Passive mode: pass ONLY -n. AirSnare treats -n together with
-                    # any CLI deauth option (-d/-a/-t) as contradictory and exits.
-                    # Its conflict check keys on whether those flags appear on the
-                    # command line, not on the resulting state, so config-file
-                    # deauth values are ignored under -n and never trigger it.
-                    # (Older AirSnare keyed on state, so we used to pass the
-                    # defaults explicitly to override ~/.airsnarerc. That
-                    # workaround now causes the very conflict it once avoided —
-                    # see issue #12.)
+                    # Passive mode: pass -n and nothing deauth-related.
+                    #
+                    # AirSnare auto-loads ~/.airsnarerc and checks the -n/deauth
+                    # conflict on the *resulting* state, not just on CLI flags.
+                    # A user's rc that carries active-mode deauth tuning
+                    # (deauth_count/attempts/interval — exactly the file AirJack
+                    # users keep for active mode) therefore makes AirSnare abort
+                    # with "-d/-a/-t conflict with -n" even though AirJack passed
+                    # only -n. --config does not override the auto-loaded rc.
+                    #
+                    # Run AirSnare with an empty HOME so no rc is loaded and it
+                    # falls back to its built-in (deauth-free) defaults. This is
+                    # scoped to passive mode and never touches the user's rc.
+                    clean_home = tempfile.mkdtemp(prefix='airjack-home-')
+                    cmd[1:1] = ['env', f'HOME={clean_home}']
                     cmd.append('-n')
                 # AirSnare default log level is ERROR (0); -v raises it to INFO (1)
                 # which is required to see "New client" and "^_^ Full handshake" events.
@@ -2624,6 +2631,7 @@ class WiFiCracker:
                 clients_seen: set = set()
                 deauth_sent = 0
                 handshake_found = False
+                rc_conflict = False   # airsnare rc/-n deauth conflict seen?
 
                 print(f"[INFO] Capture timeout: {timeout_seconds // 60} minutes\n")
 
@@ -2751,10 +2759,25 @@ class WiFiCracker:
                         emit("   Use passive mode (remove -d flag) or an external USB Wi-Fi adapter.")
                         emit("   See: https://github.com/rtulke/airsnare#packet-injection-deauth")
 
+                    # "[!] Options -d, -a, -t (deauth attacks) conflict with -n
+                    #      (passive mode)" — AirSnare loaded deauth settings from a
+                    # config file and refuses to combine them with passive mode.
+                    elif 'conflict with -n' in line:
+                        rc_conflict = True
+
                 # AirSnare exited normally (EOF on stdout).
                 return_code = process.wait()
                 if return_code != 0:
                     self.log.error(f"AirSnare exited with code {return_code}")
+                    if rc_conflict:
+                        self.log.error(
+                            "AirSnare loaded active-mode deauth settings from a "
+                            "config file (e.g. ~/.airsnarerc) that conflict with "
+                            "passive mode.")
+                        self.log.error(
+                            "Fix: comment out deauth_count/deauth_attempts/"
+                            "deauth_interval in ~/.airsnarerc, or run with "
+                            "--capture-tool zizzania.")
                     return False
 
             except KeyboardInterrupt:
@@ -2772,6 +2795,8 @@ class WiFiCracker:
                     progress.stop()
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 self._terminate_capture_process(process)
+                if clean_home:
+                    shutil.rmtree(clean_home, ignore_errors=True)
 
             # Check if capture file was created
             if not exists(self.capture_file):
