@@ -1,126 +1,130 @@
 #!/usr/bin/env python3
-"""
-Test config manager without requiring CoreWLAN/CoreLocation
+"""Tests for the real ConfigManager in airjack.py.
+
+These import the production class directly so a regression in
+create_default_config() or load_config() actually fails the suite.
+Each test runs in its own temporary directory, so runs never collide
+and leave no artifacts behind.
 """
 
-import sys
 import os
+import sys
+import tempfile
 import configparser
-from os.path import expanduser, join, exists, dirname
+from os.path import exists, join
 
-class ConfigManager:
-    """Manages configuration file operations."""
+try:
+    from airjack import ConfigManager
+except ImportError as exc:
+    # airjack.py hard-imports the macOS CoreWLAN/CoreLocation frameworks.
+    # Off macOS (or without pyobjc) the tool cannot run anyway, so skipping
+    # here is honest rather than a hidden pass.
+    print(f"SKIP: cannot import airjack ({exc}); macOS + pyobjc required.")
+    sys.exit(0)
 
-    DEFAULT_USER_CONFIG = "~/.airjack.conf"
-    DEFAULT_SYSTEM_CONFIG = "/etc/airjack.conf"
 
-    def __init__(self):
-        """Initialize the config manager."""
-        self.config = configparser.ConfigParser()
+def test_create_default_config():
+    """create_default_config() writes the expected sections and values."""
+    print("Testing create_default_config()...")
 
-    def create_default_config(self, config_path: str) -> bool:
-        """Create a default configuration file."""
-        config_path = os.path.expanduser(config_path)
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = join(tmp, "airjack.conf")
 
-        # Create default config
-        self.config["General"] = {
-            "capture_file": "capture.pcap",
-            "hashcat_file": "capture.hc22000",
-            "auth_timeout": "60",
-            "cleanup": "false",
-        }
+        config_mgr = ConfigManager()
+        result = config_mgr.create_default_config(config_path)
+        assert result is True, "create_default_config should return True"
+        assert exists(config_path), "config file should exist after creation"
+        print(f"  OK config file created at {config_path}")
 
-        self.config["Paths"] = {
-            "hashcat_path": join(expanduser('~'), 'hashcat', 'hashcat'),
-            "airsnare_path": join(expanduser('~'), 'airsnare', 'src', 'airsnare'),
-        }
+        parser = configparser.ConfigParser()
+        parser.read(config_path)
 
-        self.config["Defaults"] = {
-            "interface": "",
-            "deauth": "false",
-            "optimize": "false",
-            "verbose": "false",
-        }
+        for section in ("General", "Paths", "Defaults"):
+            assert section in parser.sections(), f"missing section: {section}"
+        print("  OK sections General/Paths/Defaults present")
 
-        # Ensure directory exists
-        os.makedirs(dirname(config_path), exist_ok=True)
+        assert parser["General"]["capture_file"] == "capture.pcap"
+        assert parser["General"]["hashcat_file"] == "capture.hc22000"
+        assert parser["General"]["auth_timeout"] == "60"
+        assert parser["General"]["cleanup"] == "false"
+        print("  OK [General] values correct")
 
-        # Write config
+        # These keys are what the current production code writes. The old
+        # hand-copied test checked only hashcat_path/airsnare_path and so
+        # silently drifted from the real schema.
+        for key in ("hashcat_path", "airsnare_path", "zizzania_path",
+                    "capture_tool"):
+            assert key in parser["Paths"], f"missing [Paths] key: {key}"
+        print("  OK [Paths] keys match production schema")
+
+
+def test_load_config_roundtrip():
+    """load_config() reads back what create_default_config() wrote."""
+    print("Testing load_config() round-trip...")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        config_path = join(tmp, "airjack.conf")
+
+        assert ConfigManager().create_default_config(config_path) is True
+
+        loaded = ConfigManager().load_config(config_path)
+        assert isinstance(loaded, dict) and loaded, "load_config should return a non-empty dict"
+        assert loaded["capture_file"] == "capture.pcap"
+        assert loaded["auth_timeout"] == "60"
+        assert loaded["capture_tool"] in ("airsnare", "zizzania")
+        print("  OK load_config returns the written values")
+
+
+def test_bare_filename_guard():
+    """A config path with no directory component must not raise.
+
+    Exercises the deliberate `dirname(config_path) or '.'` guard, since
+    os.makedirs("") would otherwise raise FileNotFoundError.
+    """
+    print("Testing bare-filename guard...")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        prev_cwd = os.getcwd()
+        os.chdir(tmp)
         try:
-            with open(config_path, 'w') as configfile:
-                self.config.write(configfile)
-            return True
-        except Exception as e:
-            print(f"Error creating config file: {e}")
-            return False
+            result = ConfigManager().create_default_config("airjack.conf")
+            assert result is True, "bare filename should succeed in CWD"
+            assert exists(join(tmp, "airjack.conf"))
+            print("  OK bare filename handled via CWD fallback")
+        finally:
+            os.chdir(prev_cwd)
 
 
-def test_config_creation():
-    """Test config file creation"""
-    print("Testing config file creation...")
+def main():
+    print("=" * 60)
+    print("ConfigManager Tests (against real airjack.py)")
+    print("=" * 60 + "\n")
 
-    # Create a test config in /tmp
-    test_config_path = "/tmp/test_airjack.conf"
+    tests = [
+        test_create_default_config,
+        test_load_config_roundtrip,
+        test_bare_filename_guard,
+    ]
 
-    # Remove if exists
-    if exists(test_config_path):
-        os.remove(test_config_path)
+    passed = 0
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            passed += 1
+            print()
+        except AssertionError as exc:
+            failed += 1
+            print(f"  FAIL {test.__name__}: {exc}\n")
+        except Exception as exc:  # noqa: BLE001 - surface any unexpected error
+            failed += 1
+            print(f"  ERROR {test.__name__}: {exc}\n")
 
-    # Create config
-    config_mgr = ConfigManager()
-    result = config_mgr.create_default_config(test_config_path)
-
-    if not result:
-        print("  ✗ Failed to create config file")
-        return False
-
-    print(f"  ✓ Config file created at: {test_config_path}")
-
-    # Verify it exists
-    if not exists(test_config_path):
-        print("  ✗ Config file doesn't exist after creation")
-        return False
-
-    print("  ✓ Config file exists")
-
-    # Read and verify contents
-    parser = configparser.ConfigParser()
-    parser.read(test_config_path)
-
-    # Check sections
-    expected_sections = ['General', 'Paths', 'Defaults']
-    for section in expected_sections:
-        if section not in parser.sections():
-            print(f"  ✗ Missing section: {section}")
-            return False
-        print(f"  ✓ Section '{section}' exists")
-
-    # Check some specific values
-    if parser['General']['capture_file'] != 'capture.pcap':
-        print("  ✗ Wrong capture_file value")
-        return False
-
-    if parser['General']['auth_timeout'] != '60':
-        print("  ✗ Wrong auth_timeout value")
-        return False
-
-    print("  ✓ Config values are correct")
-
-    # Cleanup
-    os.remove(test_config_path)
-    print("  ✓ Test cleanup complete\n")
-
-    return True
+    print("=" * 60)
+    print(f"Results: {passed} passed, {failed} failed")
+    print("=" * 60)
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    print("=" * 60)
-    print("Config Manager Tests")
-    print("=" * 60 + "\n")
-
-    if test_config_creation():
-        print("All config tests passed!")
-        sys.exit(0)
-    else:
-        print("Config tests failed!")
-        sys.exit(1)
+    sys.exit(main())
