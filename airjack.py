@@ -2823,8 +2823,10 @@ class WiFiCracker:
         Returns:
             bool: True if successful, False otherwise
         """
-        # Check if capture file exists
-        if not exists(self.hashcat_file):
+        # Check if the handshake file exists. Skipped in dry-run: capture was
+        # simulated and never produced one, so demanding it here would abort the
+        # simulated end-to-end flow before the dry-run short-circuits below.
+        if not self.args.dry_run and not exists(self.hashcat_file):
             self.log.error(f"Capture file not found: {self.hashcat_file}")
             return False
             
@@ -2853,21 +2855,19 @@ class WiFiCracker:
         if method == 1:  # Dictionary attack
             if self.args.wordlist is None:
                 wordlist = input('\nInput a wordlist path: ')
-                if not exists(wordlist):
-                    self.log.error(f"Wordlist not found: {wordlist}")
-                    return False
             else:
                 wordlist = self.args.wordlist
-                if not exists(wordlist):
-                    self.log.error(f"Wordlist not found: {wordlist}")
-                    return False
-                    
-            self.log.info(f"Starting dictionary attack using: {wordlist}")
-            
+
             if self.args.dry_run:
-                self.log.info("DRY RUN: Would run hashcat dictionary attack (skipped)")
+                self.log.info(f"DRY RUN: Would run hashcat dictionary attack using: {wordlist} (skipped)")
                 return True
-                
+
+            if not exists(wordlist):
+                self.log.error(f"Wordlist not found: {wordlist}")
+                return False
+
+            self.log.info(f"Starting dictionary attack using: {wordlist}")
+
             # Build command
             cmd = [self.hashcat_path, '-m', '22000', self.hashcat_file, wordlist]
             if self.args.optimize:
