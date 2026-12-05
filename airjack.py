@@ -2344,7 +2344,7 @@ class WiFiCracker:
                 TextColumn("[progress.description]{task.description}"),
                 TimeElapsedColumn(),
                 console=self.console,
-                transient=False,
+                transient=True,   # erase the live line when capture ends
             )
         return None
 
@@ -2478,10 +2478,11 @@ class WiFiCracker:
             print("  2. A client reconnects after disconnection")
 
             if not self.args.deauth:
-                print("\n⚠️  Deauth is DISABLED (-n flag)")
+                print("\n⚠️  Deauth is DISABLED (passive mode — the default)")
                 print("  - Waiting passively for clients to connect naturally")
                 print("  - This can take 5-30 minutes or longer")
-                print("  - Recommendation: Enable deauth with -d flag for faster capture")
+                print("  - Recommendation: Enable deauth with -d for faster capture")
+                print("    (not supported on Apple Silicon built-in Wi-Fi)")
             else:
                 print("\n✓ Deauth is ENABLED")
                 print("  - Actively disconnecting clients to force reconnection")
