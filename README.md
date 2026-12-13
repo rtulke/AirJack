@@ -183,7 +183,12 @@ Network Selection:
   -i INTERFACE, --interface INTERFACE
                         Network interface to use
   -n INDEX, --network-index INDEX
-                        Select network by index (skips interactive selection)
+                        Select network by index. NOTE: the index is the
+                        position in the RSSI-sorted list and varies between
+                        scans — prefer --bssid for scripting.
+  -b BSSID, --bssid BSSID
+                        Select the target by BSSID (stable across scans;
+                        takes precedence over --network-index)
 
 Capture Options:
   -d, --deauth          Enable deauthentication (default: disabled)

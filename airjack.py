@@ -2783,6 +2783,21 @@ class WiFiCracker:
             return -1
 
         try:
+            # BSSID selection takes precedence over the index: the index is
+            # just the AP's position in the RSSI-sorted list and so changes
+            # between scans, which makes -n unreliable for scripting/repeats.
+            # A BSSID always points at the same AP.
+            if getattr(self.args, 'bssid', None):
+                target = self.args.bssid.strip().lower()
+                for i, n in enumerate(self.networks):
+                    if (n.get('bssid') or '').lower() == target:
+                        return i
+                self.log.error(f"BSSID {self.args.bssid} not found among the "
+                               f"{len(self.networks)} scanned networks.")
+                self.log.error("Scanned BSSIDs: "
+                               + ", ".join(n['bssid'] for n in self.networks))
+                return -1
+
             if self.args.network_index is not None:
                 x = int(self.args.network_index) - 1
                 if x < 0 or x >= len(self.networks):
@@ -3820,7 +3835,14 @@ def setup_argparse() -> argparse.ArgumentParser:
                       help='List detected Wi-Fi interfaces (and whether each is '
                            'CoreWLAN-scannable), then exit')
     parser.add_argument('-n', '--network-index', type=int, default=None,
-                      help='Select network by index (skips interactive selection)')
+                      help='Select network by index (skips interactive selection). '
+                           'Note: the index is the position in the RSSI-sorted '
+                           'list and varies between scans — prefer --bssid for '
+                           'scripting.')
+    parser.add_argument('-b', '--bssid', default=None, metavar='AA:BB:CC:DD:EE:FF',
+                      help='Select the target by BSSID (stable across scans; '
+                           'takes precedence over --network-index, skips '
+                           'interactive selection)')
 
     # Capture options
     parser.add_argument('-d', '--deauth', action='store_true',

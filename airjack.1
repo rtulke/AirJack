@@ -76,8 +76,15 @@ Common values: \fBen0\fR, \fBen1\fR. Use \fBifconfig\fR to list available interf
 .TP
 .BI \-n " INDEX" ", \-\-network\-index=" INDEX
 Automatically select a network by its index number (1-based), skipping the interactive
-network selection menu. Useful for scripting and automation. Example: \fB\-n 1\fR selects
-the first network in the scan results.
+network selection menu. Note: the index is the AP's position in the RSSI-sorted list and
+therefore varies between scans, so it is not reliable for scripting \(em prefer
+\fB\-\-bssid\fR.
+.TP
+.BI \-b " BSSID" ", \-\-bssid=" BSSID
+Select the target network by BSSID (e.g. \fBAA:BB:CC:DD:EE:FF\fR), skipping the
+interactive menu. Unlike \fB\-\-network\-index\fR this is stable across scans and takes
+precedence over it. If no scanned network matches, AirJack lists the BSSIDs it did see
+and exits.
 
 .SS Capture Options
 .TP
