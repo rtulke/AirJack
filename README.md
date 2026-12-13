@@ -1,6 +1,6 @@
 # AirJack
 
-AirJack scans nearby Wi-Fi networks on macOS using CoreWLAN, helps you pick a target, and orchestrates [AirSnare](https://github.com/rtulke/airsnare) plus [hcxpcapngtool](https://github.com/ZerBea/hcxtools) to capture WPA/WPA2/WPA3 handshakes. It then converts the capture to [hashcat](https://hashcat.net/hashcat/) format and guides you through dictionary, brute-force, or manual cracking workflows with optional cleanup for sensitive files.
+AirJack scans nearby Wi-Fi networks, helps you pick a target, and captures WPA/WPA2/WPA3 handshakes. On **macOS** it uses CoreWLAN and drives [AirSnare](https://github.com/rtulke/airsnare) (or [zizzania](https://github.com/cyrus-and/zizzania)); on **Linux** it uses `iw` and a built-in [scapy](https://scapy.net/) capture backend (with AirSnare/zizzania optional). It then converts the capture to [hashcat](https://hashcat.net/hashcat/) format with [hcxpcapngtool](https://github.com/ZerBea/hcxtools) and guides you through dictionary, brute-force, or manual cracking workflows with optional cleanup for sensitive files.
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
@@ -19,14 +19,22 @@ This tool is provided for **EDUCATIONAL PURPOSES ONLY**. Only use AirJack on net
 ## Requirements
 
 ### System Requirements
-- macOS (uses CoreWLAN and CoreLocation)
-- Python 3.7+
+- **macOS** (uses CoreWLAN and CoreLocation), Python 3.7+, **or**
+- **Linux** (Debian/Ubuntu etc.), Python 3.8+, with a monitor-mode–capable
+  Wi-Fi adapter. Tested with an ALFA MT7921AU (mt7921u) on Debian 13 / kernel
+  6.12; built-in Intel adapters often do monitor but not injection (so no
+  deauth). Run AirJack with `sudo` on Linux (raw 802.11 sockets need root).
 
 ### External Dependencies
 These tools must be installed separately:
-- [AirSnare](https://github.com/rtulke/airsnare) - WPA handshake capture tool (recommended)
-- [hashcat](https://hashcat.net/hashcat/) - Password recovery utility
-- [hcxpcapngtool](https://github.com/ZerBea/hcxtools) - Conversion tool for handshake captures
+- [hashcat](https://hashcat.net/hashcat/) - Password recovery utility (both platforms)
+- [hcxpcapngtool](https://github.com/ZerBea/hcxtools) - Converts captures to hashcat format (both platforms)
+- Capture backend:
+  - **macOS**: [AirSnare](https://github.com/rtulke/airsnare) (recommended) or [zizzania](https://github.com/cyrus-and/zizzania)
+  - **Linux**: none required — the built-in **scapy** backend is the default
+    (`pip install scapy`). AirSnare/zizzania are optional (`--capture-tool`).
+- Linux system tools: `iw` and `iproute2` (`ip`); `NetworkManager` (`nmcli`)
+  recommended for reconnect.
 
 
 ### Quick Setup (macOS)
@@ -87,13 +95,52 @@ $ vim ~/.airjack.conf
 $ man airjack
 ```
 
+## Installation (Linux)
+
+```bash
+# System tools and headers
+sudo apt install iw iproute2 hashcat hcxtools libpcap-dev network-manager
+
+# Python deps (a venv is fine on Linux — no system-Python requirement)
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt   # pulls in scapy, prettytable, pyfiglet
+
+# Run (Linux needs root for monitor mode / raw sockets)
+sudo ./venv/bin/python airjack.py -i <wlan-iface>
+```
+
+The built-in **scapy** backend needs no external capture tool. To use the
+optional backends, build them and select with `--capture-tool`:
+
+```bash
+# zizzania
+git clone https://github.com/cyrus-and/zizzania ~/zizzania
+cd ~/zizzania && make -f config.Makefile && make      # -> ~/zizzania/src/zizzania
+
+# airsnare (on Debian 13/glibc the be16toh family needs _DEFAULT_SOURCE)
+git clone https://github.com/rtulke/airsnare ~/airsnare
+cd ~/airsnare && make config && \
+  make COMPILER_FLAGS="-Wall -isystem external/ -O3 -Os -D_DEFAULT_SOURCE"
+```
+
+On Linux the external backends cannot use libpcap's own RFMON on mac80211
+drivers; AirJack puts the interface into monitor mode via `iw` first and passes
+`-M` automatically, so no extra flags are needed.
+
 ## Usage
 
 ### Basic Usage
 
-**Recommended (uses launcher script):**
+**macOS (recommended — uses launcher script):**
 ```bash
 ./airjack
+```
+
+**Linux (run with sudo):**
+```bash
+sudo ./venv/bin/python airjack.py -i wlan0            # scapy backend (default)
+sudo ./venv/bin/python airjack.py -i wlan0 -d --wait 2m   # with deauth
 ```
 
 **Or directly with Python:**
@@ -128,8 +175,9 @@ Tool Paths:
   --zizzania-path PATH  Path to zizzania executable
 
 Capture Backend:
-  --capture-tool {airsnare,zizzania}
-                        Select capture backend (default: auto, prefers zizzania if available)
+  --capture-tool {scapy,airsnare,zizzania}
+                        Select capture backend (default: airsnare/zizzania on
+                        macOS, built-in scapy on Linux)
 
 Network Selection:
   -i INTERFACE, --interface INTERFACE
@@ -402,6 +450,15 @@ If your Wi-Fi interface gets stuck in monitor mode or you cannot reconnect to yo
 - Can disable monitor mode and re-enable Wi-Fi power.
 
 See [`README_connect.md`](https://github.com/rtulke/AirJack/blob/main/README_connect.md) for details and usage examples.
+
+On **Linux**, AirJack normally restores managed mode itself after a capture. If
+a crash leaves the adapter stuck in monitor mode, recover (and optionally
+reconnect) with the Linux backend directly:
+
+```bash
+sudo python3 wifi_linux.py -i wlan0 --recover            # monitor -> managed
+sudo python3 wifi_linux.py -i wlan0 --reconnect "MySSID"  # recover + nmcli join
+```
 
 ## License
 

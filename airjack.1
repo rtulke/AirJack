@@ -1,7 +1,7 @@
 .TH AIRJACK 1 "November 2025" "AirJack 1.0" "User Commands"
 
 .SH NAME
-airjack \- WiFi security testing tool for macOS
+airjack \- WiFi security testing tool for macOS and Linux
 
 .SH SYNOPSIS
 .B airjack
@@ -62,8 +62,10 @@ file value (when set) or auto-detects via \fB$PATH\fR/Homebrew before falling ba
 .SS Capture Backend
 .TP
 .BI "\-\-capture\-tool=" BACKEND
-Select capture backend: \fBzizzania\fR (preferred) or \fBairsnare\fR. Default: auto
-prefers zizzania when found, otherwise airsnare. Use this to force a specific tool.
+Select capture backend: \fBscapy\fR, \fBzizzania\fR, or \fBairsnare\fR. Default:
+on macOS, airsnare/zizzania (prefers airsnare when present); on Linux, the
+built-in \fBscapy\fR backend (no external binary). On Linux the external
+backends are driven in a pre-set monitor interface (AirJack passes \fB\-M\fR).
 
 .SS Network Selection
 .TP
@@ -432,12 +434,37 @@ Some operations may require elevated privileges. Try running with \fBsudo\fR.
 The capture file doesn't contain a valid WPA handshake or PMKID. Recapture with
 deauth enabled or increase capture duration.
 
+.SH PLATFORM NOTES (LINUX)
+On Linux, AirJack uses \fBiw\fR (nl80211) for scanning and interface control and
+a built-in \fBscapy\fR backend for capture; there is no CoreWLAN or Location
+Services step. Requirements: \fBiw\fR, \fBiproute2\fR, a monitor-mode\(hycapable
+adapter, and (for deauth) one that supports injection. Run AirJack with
+\fBsudo\fR \(em capture needs raw 802.11 sockets / RFMON.
+.PP
+AirJack takes the capture interface out of NetworkManager's control and into
+monitor mode for the duration, then restores managed mode. If a crash leaves the
+card in monitor mode, recover with:
+.PP
+.RS
+.nf
+sudo python3 wifi_linux.py \-i \fIIFACE\fR \-\-recover
+sudo python3 wifi_linux.py \-i \fIIFACE\fR \-\-reconnect \fISSID\fR
+.fi
+.RE
+.PP
+The optional external backends (\fBzizzania\fR, \fBairsnare\fR) must be built
+from source; see the README. On Linux they are launched against the pre-set
+monitor interface with \fB\-M\fR, because libpcap RFMON does not work on
+mac80211 drivers.
+
 .SH SEE ALSO
 .BR hashcat (1),
+.BR iw (8),
+.BR nmcli (1),
 .BR tcpdump (1),
 .BR aircrack-ng (1),
 .BR wireshark (1),
-.BR ifconfig (8)
+.BR ip (8)
 
 .PP
 Online resources:

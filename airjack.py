@@ -102,24 +102,67 @@ def _ensure_macos_frameworks() -> None:
     # No suitable interpreter found — fall through to the informative error.
 
 
+def _fix_sudo_home() -> None:
+    """On Linux under sudo, make ``~`` resolve to the invoking user's home.
+
+    Linux capture needs root (raw 802.11 sockets for scapy; RFMON for the
+    external backends), so AirJack is run with sudo there — unlike macOS, which
+    must stay unprivileged. But sudo on Debian resets ``HOME`` to ``/root``,
+    which would send tool-path detection (~/zizzania, ~/airsnare, ~/hashcat),
+    config discovery (~/.airjack.conf) and the vendor DB to root's home instead
+    of the user's. Resolve the real home from ``SUDO_USER`` and restore it so
+    every ``expanduser('~')`` is correct. No-op on macOS and when not run via
+    sudo.
+    """
+    if sys.platform == "darwin":
+        return
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user or sudo_user == "root":
+        return
+    try:
+        import pwd
+        home = pwd.getpwnam(sudo_user).pw_dir
+    except (KeyError, ImportError):
+        return
+    if home and os.path.isdir(home):
+        os.environ["HOME"] = home
+
+
 _ensure_macos_frameworks()
 
+# prettytable / pyfiglet are pure-Python and cross-platform: always required.
 try:
-    import CoreWLAN
-    import CoreLocation
-    from Foundation import NSObject, NSRunLoop, NSDate
     from prettytable import PrettyTable
     from pyfiglet import Figlet
 except ImportError as e:
     print(f"Error: Missing required dependency: {e}")
-    print("\n=== Troubleshooting Guide ===")
+    print("\nPlease install required packages with:")
+    print("  pip3 install prettytable pyfiglet")
+    sys.exit(1)
 
-    if "CoreWLAN" in str(e) or "CoreLocation" in str(e):
+# CoreWLAN / CoreLocation / Foundation are macOS-only system frameworks.
+# On macOS their absence is a real configuration error (wrong Python), so we
+# show the troubleshooting guide and exit. On any other platform (Linux, etc.)
+# they are expected to be absent by design — the Linux Wi-Fi backend does not
+# use them — so we import them only on Darwin and otherwise leave the names as
+# None. Code paths that need them are selected per-platform at runtime.
+CoreWLAN = None
+CoreLocation = None
+NSObject = NSRunLoop = NSDate = None
+_MACOS_FRAMEWORKS = False
+if sys.platform == "darwin":
+    try:
+        import CoreWLAN
+        import CoreLocation
+        from Foundation import NSObject, NSRunLoop, NSDate
+        _MACOS_FRAMEWORKS = True
+    except ImportError as e:
+        print(f"Error: Missing required dependency: {e}")
+        print("\n=== Troubleshooting Guide ===")
         print("\nCoreWLAN and CoreLocation are macOS system frameworks.")
         print("They cannot be installed via pip.")
         print("\nPossible causes:")
         print("1. You are using a non-system Python (e.g., from python.org or Homebrew)")
-        print("2. You are not running on macOS")
         print("\nSolution:")
         print("- Easiest: start via the launcher instead: ./airjack")
         print("- Or use the system Python directly: /usr/bin/python3 airjack.py")
@@ -128,11 +171,7 @@ except ImportError as e:
         print("\nExample:")
         print("  /usr/bin/python3 -m pip install prettytable pyfiglet")
         print("  /usr/bin/python3 airjack.py")
-    else:
-        print("\nPlease install required packages with:")
-        print("  pip3 install prettytable pyfiglet")
-
-    sys.exit(1)
+        sys.exit(1)
 
 
 # Optional: rich provides a nicer terminal UI (colored tables, panels).
@@ -149,20 +188,26 @@ except ImportError:
     _RICH_AVAILABLE = False
 
 
-class _AirJackLocationDelegate(NSObject):
-    """Minimal CLLocationManager delegate.
+# The delegate subclasses NSObject, which only exists when the macOS frameworks
+# are loaded. Define it on macOS; elsewhere leave a None placeholder so the
+# module still imports (the Linux backend never instantiates it).
+if _MACOS_FRAMEWORKS:
+    class _AirJackLocationDelegate(NSObject):
+        """Minimal CLLocationManager delegate.
 
-    CoreLocation only surfaces the permission prompt and registers the process
-    in the Location Services list when a delegate is set *and* the owning
-    thread's run loop is being serviced. The callback body can stay empty — its
-    mere presence, combined with a running run loop (see
-    request_location_permission), is what lets macOS present the prompt and
-    create the Location Services entry. Without this, requestWhenInUse...
-    returns silently and nothing ever appears (issue #11).
-    """
+        CoreLocation only surfaces the permission prompt and registers the
+        process in the Location Services list when a delegate is set *and* the
+        owning thread's run loop is being serviced. The callback body can stay
+        empty — its mere presence, combined with a running run loop (see
+        request_location_permission), is what lets macOS present the prompt and
+        create the Location Services entry. Without this, requestWhenInUse...
+        returns silently and nothing ever appears (issue #11).
+        """
 
-    def locationManagerDidChangeAuthorization_(self, manager):
-        pass
+        def locationManagerDidChangeAuthorization_(self, manager):
+            pass
+else:
+    _AirJackLocationDelegate = None
 
 
 # ---------------------------------------------------------------------------
@@ -1469,7 +1514,12 @@ class WiFiCracker:
             args: Command-line arguments parsed by argparse
         """
         self.args = args
-        
+
+        # Platform flag, needed early (setup_tools consults it to pick the
+        # default capture backend). The heavy backend objects are created
+        # further down, once logging is up.
+        self.is_macos = (sys.platform == "darwin")
+
         # Load config if specified or available
         self.config_manager = ConfigManager()
         self.config = self.config_manager.load_config(args.config)
@@ -1488,9 +1538,20 @@ class WiFiCracker:
         self.default_interface = detect_wifi_interface_mac()
         self.resolved_interface = None
 
-        # Initialize CoreWLAN
-        self.cwlan_client = CoreWLAN.CWWiFiClient.sharedWiFiClient()
-        self.cwlan_interface = self.cwlan_client.interface()
+        # Platform Wi-Fi backend. macOS uses CoreWLAN directly (as before);
+        # other platforms (Linux) route scan / interface / capture control
+        # through a per-OS backend that yields the same network-dict shape.
+        # self.is_macos was set at the top of __init__.
+        self.linux_wifi = None
+        if self.is_macos:
+            # Initialize CoreWLAN
+            self.cwlan_client = CoreWLAN.CWWiFiClient.sharedWiFiClient()
+            self.cwlan_interface = self.cwlan_client.interface()
+        else:
+            from wifi_linux import LinuxWiFi
+            self.cwlan_client = None
+            self.cwlan_interface = None
+            self.linux_wifi = LinuxWiFi(log=self.log)
         
         # Output files (from config or defaults)
         self.capture_file = self.args.capture_file
@@ -1623,17 +1684,34 @@ class WiFiCracker:
             join(BASE_DIR, 'airsnare', 'src', 'airsnare')
         ]) or join(expanduser('~'), 'airsnare', 'src', 'airsnare')
 
-        # Decide capture tool (prefer airsnare — actively maintained)
+        # Decide capture tool.
+        #   macOS: prefer airsnare (actively maintained), else zizzania.
+        #   Linux: default to the built-in scapy backend — zizzania/airsnare
+        #          remain fully supported but optional (external builds).
         if preferred_capture:
             self.capture_tool = preferred_capture
-        else:
+        elif self.is_macos:
             self.capture_tool = 'airsnare' if is_executable(a_path) else 'zizzania'
+        else:
+            self.capture_tool = 'scapy'
 
-        # Assign capture path
-        if self.capture_tool == 'zizzania':
+        # Assign capture path. The scapy backend has no external binary.
+        if self.capture_tool == 'scapy':
+            self.capture_path = None
+        elif self.capture_tool == 'zizzania':
             self.capture_path = z_path
         else:
             self.capture_path = a_path
+
+        # The scapy backend needs the scapy module rather than an executable.
+        if self.capture_tool == 'scapy':
+            try:
+                import scapy  # noqa: F401
+            except ImportError:
+                self.log.error("The 'scapy' capture backend requires the scapy "
+                               "package: pip install scapy")
+                if not self.args.ignore_missing:
+                    sys.exit(1)
 
         # Enforce requested backend presence
         if preferred_capture == 'zizzania' and not is_executable(self.capture_path):
@@ -1666,7 +1744,7 @@ class WiFiCracker:
                     self.log.info(f"Hint: Found hashcat at {homebrew_hashcat}")
                     self.log.info(f"Use --hashcat-path {homebrew_hashcat} or add to config file")
 
-            if not is_executable(self.capture_path):
+            if self.capture_tool != 'scapy' and not is_executable(self.capture_path):
                 missing_tools.append(f"{self.capture_tool}: {self.capture_path}")
                 found_airsnare = find_tool_path('airsnare')
                 found_zizzania = find_tool_path('zizzania')
@@ -1726,6 +1804,11 @@ class WiFiCracker:
     def resolve_interface(self) -> Optional[str]:
         """Determine which Wi-Fi interface to use (with interactive fallback)."""
         if self.resolved_interface:
+            return self.resolved_interface
+
+        # Linux: resolve via sysfs (honours -i when it names a wireless device).
+        if not self.is_macos:
+            self.resolved_interface = self.linux_wifi.resolve_interface(self.args.interface)
             return self.resolved_interface
 
         # CLI override
@@ -1978,6 +2061,11 @@ class WiFiCracker:
         Returns:
             bool: True if authorized, False otherwise
         """
+        # Location Services is a macOS concept only. On Linux there is no such
+        # gate (BSSIDs come straight from iw), so authorization is a no-op.
+        if not self.is_macos:
+            return True
+
         # macOS never shows the Location Services prompt to a root process, and
         # a sudo run is attributed to root rather than the terminal app — so no
         # entry is created. The main process must run unprivileged; AirJack
@@ -2442,12 +2530,62 @@ class WiFiCracker:
                 ])
             print("\n" + str(table))
 
+    def _scan_networks_linux(self) -> bool:
+        """Linux scan path: populate self.networks via the iw backend.
+
+        Mirrors the macOS path's post-processing (sort by RSSI, render the
+        selection table, flag a genuinely empty scan) so the shared run() flow
+        and selection UI are unchanged.
+        """
+        from wifi_linux import LinuxWiFiError
+
+        iface = self.resolve_interface()
+        if not iface:
+            self.log.error("No wireless interface found.")
+            self.scan_found_nothing = True
+            return False
+        # A previous capture that crashed or was killed can leave the card in
+        # monitor mode, which makes `iw scan` fail. Recover it first.
+        self.linux_wifi.recover_interface(iface)
+        self.log.info(f"Scanning for networks on {iface}...")
+        self.scan_found_nothing = False
+        self.networks = []
+
+        try:
+            self.networks = self.linux_wifi.scan(iface)
+        except LinuxWiFiError as e:
+            self.log.error(f"Scan failed: {e}")
+            return False
+        except Exception as e:  # noqa: BLE001 - surface unexpected backend errors
+            self.log.error(f"Unexpected error during scan: {e}")
+            return False
+
+        # Drop entries without a usable BSSID (capture needs it). iw always
+        # reports a BSSID, so this is just belt-and-braces.
+        self.networks = [n for n in self.networks if n.get("bssid")]
+
+        if not self.networks:
+            self.log.error("No networks found.")
+            self.scan_found_nothing = True
+            return False
+
+        self.networks = sorted(
+            self.networks,
+            key=lambda x: x["rssi"] if x["rssi"] is not None else -999,
+            reverse=True,
+        )
+        self._print_network_table()
+        return True
+
     def scan_networks(self) -> bool:
         """Scan for WiFi networks and display them.
 
         Returns:
             bool: True if successful, False otherwise
         """
+        if not self.is_macos:
+            return self._scan_networks_linux()
+
         # Make sure the CoreWLAN scan runs on the selected interface, not just
         # the system default — this is what lets -i / the interactive choice
         # take effect for scanning on a multi-adapter machine.
@@ -2851,22 +2989,26 @@ class WiFiCracker:
 
         clean_home = None   # temp HOME for airsnare passive mode; removed in finally
         try:
-            # Step 1: Disassociate.  CoreWLAN requires the interface to be
-            # disassociated before setWLANChannel_error_() can change the channel.
-            self.cwlan_interface.disassociate()
+            if self.is_macos:
+                # Step 1: Disassociate.  CoreWLAN requires the interface to be
+                # disassociated before setWLANChannel_error_() can change the channel.
+                self.cwlan_interface.disassociate()
 
-            # Step 2: Set the channel. setWLANChannel:error: returns
-            # (success: bool, error). Ignoring it means a failed channel tune
-            # goes unnoticed and the capture silently runs on the wrong channel
-            # until it times out 10 minutes later. Warn (don't abort): on some
-            # adapters the channel is already correct and the call still reports
-            # a soft failure.
-            chan_ok, chan_err = self.cwlan_interface.setWLANChannel_error_(channel, None)
-            if not chan_ok:
-                self.log.warning(
-                    f"Could not tune interface to the target channel ({chan_err}); "
-                    "capture may run on the wrong channel and time out."
-                )
+                # Step 2: Set the channel. setWLANChannel:error: returns
+                # (success: bool, error). Ignoring it means a failed channel tune
+                # goes unnoticed and the capture silently runs on the wrong channel
+                # until it times out 10 minutes later. Warn (don't abort): on some
+                # adapters the channel is already correct and the call still reports
+                # a soft failure.
+                chan_ok, chan_err = self.cwlan_interface.setWLANChannel_error_(channel, None)
+                if not chan_ok:
+                    self.log.warning(
+                        f"Could not tune interface to the target channel ({chan_err}); "
+                        "capture may run on the wrong channel and time out."
+                    )
+            # On Linux the interface is put into monitor mode and tuned to the
+            # target channel as part of launching the capture backend (Phase 2);
+            # there is no CoreWLAN disassociate/channel step here.
 
             # Determine the network interface
             iface = self.resolve_interface()
@@ -2878,8 +3020,40 @@ class WiFiCracker:
             self.log.info(f"Initiating handshake capture on BSSID: {bssid}")
 
             if self.args.dry_run:
-                self.log.info("DRY RUN: Would run airsnare capture (skipped)")
+                self.log.info(f"DRY RUN: Would run {self.capture_tool} capture (skipped)")
                 return True
+
+            # Linux + built-in scapy backend: monitor-mode sniff (optionally
+            # deauth) producing the pcap, then the shared hcxpcapngtool
+            # conversion. The optional external backends (airsnare/zizzania)
+            # fall through to the subprocess path below, which also works on
+            # Linux when the user selects and has them installed.
+            if not self.is_macos and self.capture_tool == 'scapy':
+                ch = channel if isinstance(channel, int) else None
+                print("\n" + "=" * 70)
+                print("Capturing WPA Handshake (scapy / monitor mode)")
+                print("=" * 70)
+                if self.args.deauth:
+                    print("\n✓ Deauth ENABLED — injecting deauth frames to force a "
+                          "client re-handshake (authorised targets only).")
+                else:
+                    print("\n⚠️  Passive mode (no deauth): waiting for a client to "
+                          "(re)connect. Use -d to speed this up.")
+                print(f"\nInterface: {iface}   Channel: {ch}   "
+                      f"Timeout: {format_duration(capture_timeout_seconds)}")
+                print("Press Ctrl+C to abort capture")
+                print("=" * 70 + "\n")
+                try:
+                    ok = self.linux_wifi.capture_handshake(
+                        iface, bssid, ch, self.capture_file,
+                        timeout=capture_timeout_seconds, deauth=self.args.deauth,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    self.log.error(f"scapy capture failed: {e}")
+                    return False
+                if not ok:
+                    return False
+                return self._convert_to_hashcat()
 
             # Explain what's happening
             print("\n" + "="*70)
@@ -2923,12 +3097,27 @@ class WiFiCracker:
             except Exception:
                 channel_number = None
 
+            # Linux: the external backends use libpcap RFMON, which fails on
+            # mac80211 drivers (e.g. mt7921: "device doesn't support monitor
+            # mode"). Put the interface into monitor mode + target channel via
+            # iw ourselves and pass -M so the backend reuses that monitor
+            # interface instead of trying to set RFMON itself.
+            linux_monitor = not self.is_macos
+            if linux_monitor:
+                if not self.linux_wifi.enter_monitor(iface):
+                    self.log.error(f"Could not put {iface} into monitor mode.")
+                    return False
+                if channel_number:
+                    self.linux_wifi.set_channel(iface, channel_number)
+
             # On macOS, CoreWLAN already set the channel before this subprocess
             # starts (see setWLANChannel_error_() call above).  Passing -c to
             # the capture tool triggers its own channel-setting logic which
             # calls networksetup / airport — both removed / broken on macOS 15+.
             # Skip -c on macOS; the interface is already on the right channel.
-            pass_channel = channel_number and platform.system() != 'Darwin'
+            # On Linux iw already set the channel, so skip -c there too.
+            pass_channel = (channel_number and platform.system() != 'Darwin'
+                            and not linux_monitor)
 
             if self.capture_tool == 'zizzania':
                 cmd = [
@@ -2976,6 +3165,11 @@ class WiFiCracker:
                     cmd.append('-vvv')
                 else:
                     cmd.append('-v')
+
+            # Linux: reuse the monitor interface iw already set up (both
+            # backends accept -M = "do not set RFMON myself").
+            if linux_monitor:
+                cmd.append('-M')
 
             if self.args.verbose:
                 self.log.debug(f"Running command: {' '.join(cmd)}")
@@ -3266,6 +3460,10 @@ class WiFiCracker:
                 self._terminate_capture_process(process)
                 if clean_home:
                     shutil.rmtree(clean_home, ignore_errors=True)
+                # Linux: hand the interface back to managed mode so the user is
+                # not left stranded in monitor mode after the backend exits.
+                if linux_monitor:
+                    self.linux_wifi.exit_monitor(iface)
 
             # Check if capture file was created
             if not exists(self.capture_file):
@@ -3273,44 +3471,51 @@ class WiFiCracker:
                 self.log.error("This may indicate that no handshake was captured.")
                 return False
 
-            # Convert the capture to hashcat-22000 format.
-            # hcxpcapngtool path was resolved in setup_tools() at startup to avoid
-            # discovering a missing binary after a 10-minute capture session.
-            self.log.info("Converting capture to hashcat format...")
-            conv_cmd = [self.hcxpcapngtool_path, '-o', self.hashcat_file, self.capture_file]
+            return self._convert_to_hashcat()
 
-            if self.args.verbose:
-                self.log.debug(f"Running command: {' '.join(conv_cmd)}")
-
-            process = subprocess.run(
-                conv_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
-
-            if process.returncode != 0:
-                self.log.error(f"Conversion error: {process.stderr}")
-                return False
-
-            # Verify the hashcat file was created
-            if not exists(self.hashcat_file):
-                self.log.error(f"Hashcat file was not created: {self.hashcat_file}")
-                self.log.error("Possible reasons:")
-                self.log.error("1. No valid handshake was captured in the pcap file")
-                self.log.error("2. The capture file format is incorrect")
-                self.log.error("3. hcxpcapngtool encountered an error")
-                if self.args.verbose:
-                    self.log.error(f"hcxpcapngtool output: {process.stdout}")
-                return False
-
-            self.log.info("Handshake ready for cracking.")
-            return True
-            
         except Exception as e:
             self.log.error(f"Error during capture: {e}")
             return False
-    
+
+    def _convert_to_hashcat(self) -> bool:
+        """Convert self.capture_file (pcap) to self.hashcat_file via hcxpcapngtool.
+
+        Shared by every capture backend (macOS AirSnare/zizzania, Linux
+        AirSnare/zizzania, Linux scapy) — the pcap format is identical.
+        """
+        # hcxpcapngtool path was resolved in setup_tools() at startup to avoid
+        # discovering a missing binary after a 10-minute capture session.
+        self.log.info("Converting capture to hashcat format...")
+        conv_cmd = [self.hcxpcapngtool_path, '-o', self.hashcat_file, self.capture_file]
+
+        if self.args.verbose:
+            self.log.debug(f"Running command: {' '.join(conv_cmd)}")
+
+        process = subprocess.run(
+            conv_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+
+        if process.returncode != 0:
+            self.log.error(f"Conversion error: {process.stderr}")
+            return False
+
+        # Verify the hashcat file was created
+        if not exists(self.hashcat_file):
+            self.log.error(f"Hashcat file was not created: {self.hashcat_file}")
+            self.log.error("Possible reasons:")
+            self.log.error("1. No valid handshake was captured in the pcap file")
+            self.log.error("2. The capture file format is incorrect")
+            self.log.error("3. hcxpcapngtool encountered an error")
+            if self.args.verbose:
+                self.log.error(f"hcxpcapngtool output: {process.stdout}")
+            return False
+
+        self.log.info("Handshake ready for cracking.")
+        return True
+
     def crack_capture(self) -> bool:
         """Crack the captured handshake.
         
@@ -3604,8 +3809,9 @@ def setup_argparse() -> argparse.ArgumentParser:
                       help='Path to airsnare executable (default: from config or ~/airsnare/src/airsnare)')
     parser.add_argument('--zizzania-path', default=None,
                       help='Path to zizzania executable (default: from config or ~/zizzania/src/zizzania)')
-    parser.add_argument('--capture-tool', choices=['airsnare', 'zizzania'], default=None,
-                      help='Capture backend to use (default: auto; prefers airsnare if present)')
+    parser.add_argument('--capture-tool', choices=['scapy', 'airsnare', 'zizzania'], default=None,
+                      help='Capture backend to use (default: airsnare/zizzania on macOS, '
+                           'built-in scapy on Linux)')
     
     # Network selection
     parser.add_argument('-i', '--interface', default=None,
@@ -3673,6 +3879,8 @@ def main() -> int:
     Returns:
         int: Exit code (0 for success, non-zero for failure)
     """
+    _fix_sudo_home()
+
     parser = setup_argparse()
     args = parser.parse_args()
 
