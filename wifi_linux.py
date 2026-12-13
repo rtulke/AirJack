@@ -537,7 +537,14 @@ class LinuxWiFi:
         if entry["has_wpa"]:
             return "WPA", False
         if entry["privacy"]:
-            return "WEP", False
+            # Privacy bit set but no RSN/WPA IE in the frame iw cached. By the
+            # textbook rule that means WEP, but a modern AP that simply did not
+            # carry its RSN IE in the captured beacon/probe (common for hidden
+            # SSIDs, Wi-Fi Direct / P2P group owners, Miracast sinks and
+            # randomized-MAC hotspots — often on 5/6 GHz, where real WEP does
+            # not exist) looks identical here. Flag the uncertainty rather than
+            # assert WEP.
+            return "WEP?", False
         return "Open", False
 
 

@@ -182,9 +182,12 @@ def test_open():
 
 
 def test_wep():
+    # Privacy bit without RSN/WPA -> uncertain ("WEP?"): could be real WEP or
+    # an AP whose RSN IE was absent from the captured frame.
     n = _one(WEP)
-    assert n["security"] == "WEP"
-    print("  OK WEP (Privacy, no RSN/WPA)")
+    assert n["security"] == "WEP?"
+    assert n["is_wpa3"] is False
+    print("  OK WEP? (Privacy, no RSN/WPA — flagged uncertain)")
 
 
 def test_hidden():
