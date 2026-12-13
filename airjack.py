@@ -2544,6 +2544,9 @@ class WiFiCracker:
             self.log.error("No wireless interface found.")
             self.scan_found_nothing = True
             return False
+        # A previous capture that crashed or was killed can leave the card in
+        # monitor mode, which makes `iw scan` fail. Recover it first.
+        self.linux_wifi.recover_interface(iface)
         self.log.info(f"Scanning for networks on {iface}...")
         self.scan_found_nothing = False
         self.networks = []

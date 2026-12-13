@@ -323,6 +323,53 @@ class LinuxWiFi:
             return False
         return True
 
+    # ---- recovery + reconnect -------------------------------------------
+
+    def recover_interface(self, iface: str) -> bool:
+        """Get *iface* back to a usable managed state.
+
+        A crashed or Ctrl-C'd capture can leave the card in monitor mode, which
+        breaks scanning and normal connectivity. Return it to managed + up. A
+        no-op (returns True) when it is already managed.
+        """
+        if self.get_type(iface) == "managed" and self.interface_is_up(iface):
+            return True
+        self._log("info", f"Recovering {iface} to managed mode...")
+        ok = self.exit_monitor(iface)
+        self.set_link_up(iface)
+        return ok
+
+    def reconnect(self, iface: Optional[str] = None, ssid: Optional[str] = None,
+                  password: Optional[str] = None) -> bool:
+        """Reconnect via NetworkManager (nmcli), best effort.
+
+        With *ssid*, join it (using *password* if given, else a stored profile).
+        Without *ssid*, ask NetworkManager to bring the device back up on
+        whatever profile it last used. Returns False if nmcli is unavailable or
+        the attempt fails.
+        """
+        nmcli = self._which("nmcli")
+        if not nmcli:
+            self._log("warning", "nmcli not found; cannot reconnect automatically.")
+            return False
+        if ssid:
+            cmd = [nmcli, "device", "wifi", "connect", ssid]
+            if password:
+                cmd += ["password", password]
+            if iface:
+                cmd += ["ifname", iface]
+        elif iface:
+            cmd = [nmcli, "device", "connect", iface]
+        else:
+            self._log("warning", "reconnect() needs an ssid or an interface.")
+            return False
+        res = self._run(cmd, root=True, timeout=45)
+        if res.returncode != 0:
+            self._log("warning",
+                      f"nmcli reconnect failed: {(res.stderr or res.stdout).strip()}")
+            return False
+        return True
+
     # ---- scapy-based handshake capture ----------------------------------
 
     def capture_handshake(self, iface: str, bssid: str, channel: Optional[int],
@@ -501,12 +548,38 @@ class LinuxWiFi:
 def _main(argv: List[str]) -> int:
     import argparse
 
-    ap = argparse.ArgumentParser(description="AirJack Linux Wi-Fi backend — live scan")
+    ap = argparse.ArgumentParser(
+        description="AirJack Linux Wi-Fi backend — scan / recover / reconnect")
     ap.add_argument("-i", "--interface", help="wireless interface (default: first found)")
     ap.add_argument("--parse-file", help="parse a saved 'iw scan' dump instead of scanning")
+    ap.add_argument("--recover", action="store_true",
+                    help="return the interface from monitor to managed mode and exit")
+    ap.add_argument("--reconnect", nargs="?", const=True, metavar="SSID",
+                    help="reconnect via nmcli (optionally to SSID) and exit")
+    ap.add_argument("--password", help="password for --reconnect SSID")
     args = ap.parse_args(argv)
 
     wifi = LinuxWiFi()
+
+    if args.recover or args.reconnect:
+        iface = wifi.resolve_interface(args.interface)
+        if not iface:
+            print("[!] No wireless interface found.", file=sys.stderr)
+            return 2
+        rc = 0
+        if args.recover or args.reconnect:
+            ok = wifi.recover_interface(iface)
+            print(f"[{'+' if ok else '!'}] {iface}: "
+                  f"{'managed mode restored' if ok else 'recovery failed'}")
+            rc = rc or (0 if ok else 1)
+        if args.reconnect:
+            ssid = None if args.reconnect is True else args.reconnect
+            ok = wifi.reconnect(iface, ssid=ssid, password=args.password)
+            print(f"[{'+' if ok else '!'}] reconnect "
+                  f"{'succeeded' if ok else 'failed'}"
+                  + (f" (SSID {ssid})" if ssid else ""))
+            rc = rc or (0 if ok else 1)
+        return rc
 
     if args.parse_file:
         with open(args.parse_file) as fh:
