@@ -289,28 +289,50 @@ class LinuxWiFi:
         m = re.search(r"^\s*type\s+(\S+)", res.stdout, re.MULTILINE)
         return m.group(1) if m else None
 
+    def set_nm_managed(self, iface: str, managed: bool) -> None:
+        """Tell NetworkManager whether to manage *iface* (best effort, no-op
+        when nmcli is absent).
+
+        While capturing, NetworkManager must NOT manage the monitor interface:
+        if it does, it reconfigures/downs the device a second or two after we
+        set monitor mode, killing the capture socket ("Network is down"). We
+        take it out of NM's hands for the capture and hand it back afterwards.
+        """
+        nmcli = self._which("nmcli")
+        if not nmcli:
+            return
+        self._run([nmcli, "device", "set", iface, "managed",
+                   "yes" if managed else "no"], root=True)
+
     def enter_monitor(self, iface: str) -> bool:
-        """Put *iface* into monitor mode (down → set type monitor → up)."""
+        """Put *iface* into monitor mode (unmanage → down → monitor → up)."""
         self.require_tools()
+        # Stop NetworkManager from touching the device first, or it will down
+        # it again moments later (Errno 100 "Network is down" in the sniffer).
+        self.set_nm_managed(iface, False)
         self._run([self.ip, "link", "set", iface, "down"], root=True)
         res = self._run([self.iw, "dev", iface, "set", "type", "monitor"], root=True)
         self._run([self.ip, "link", "set", iface, "up"], root=True)
         if res.returncode != 0:
             err = (res.stderr or res.stdout).strip()
             self._log("error", f"Could not set monitor mode on {iface}: {err}")
+            self.set_nm_managed(iface, True)
             return False
         ok = self.get_type(iface) == "monitor"
         if not ok:
             self._log("error", f"{iface} did not enter monitor mode.")
+            self.set_nm_managed(iface, True)
         return ok
 
     def exit_monitor(self, iface: str) -> bool:
-        """Return *iface* to managed mode (best effort)."""
+        """Return *iface* to managed mode and back under NetworkManager."""
         if not self.iw or not self.ip:
             return False
         self._run([self.ip, "link", "set", iface, "down"], root=True)
         res = self._run([self.iw, "dev", iface, "set", "type", "managed"], root=True)
         self._run([self.ip, "link", "set", iface, "up"], root=True)
+        # Hand the device back to NetworkManager so normal connectivity resumes.
+        self.set_nm_managed(iface, True)
         return res.returncode == 0
 
     def set_channel(self, iface: str, channel: int) -> bool:
