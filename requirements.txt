@@ -19,12 +19,14 @@ pyfiglet>=0.8.post1
 # no cp39 wheel (and is a yanked release), so pip would try to build it from
 # source and fail on current clang. Cap the pyobjc stack below 12 on Python
 # < 3.10; newer interpreters stay unbounded and get the latest release.
-pyobjc-core<12; python_version < "3.10"
-pyobjc-framework-Cocoa<12; python_version < "3.10"
-pyobjc-framework-CoreWLAN>=9.0,<12; python_version < "3.10"
-pyobjc-framework-CoreLocation>=9.0,<12; python_version < "3.10"
-pyobjc-framework-CoreWLAN>=9.0; python_version >= "3.10"
-pyobjc-framework-CoreLocation>=9.0; python_version >= "3.10"
+# All pyobjc requirements are gated to macOS with sys_platform == "darwin"
+# so pip skips them entirely on Linux/Windows (where they cannot build).
+pyobjc-core<12; python_version < "3.10" and sys_platform == "darwin"
+pyobjc-framework-Cocoa<12; python_version < "3.10" and sys_platform == "darwin"
+pyobjc-framework-CoreWLAN>=9.0,<12; python_version < "3.10" and sys_platform == "darwin"
+pyobjc-framework-CoreLocation>=9.0,<12; python_version < "3.10" and sys_platform == "darwin"
+pyobjc-framework-CoreWLAN>=9.0; python_version >= "3.10" and sys_platform == "darwin"
+pyobjc-framework-CoreLocation>=9.0; python_version >= "3.10" and sys_platform == "darwin"
 
 # For airdetect.py (passive WiFi scanner) and, on macOS 15+/26, for airjack.py
 # itself: BSSIDs are recovered from 802.11 beacons in monitor mode because
